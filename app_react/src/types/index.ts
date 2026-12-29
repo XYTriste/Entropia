@@ -9,11 +9,10 @@ export interface KPIData {
 export interface Teacher {
   id: number;
   name: string;
-  type: '专任' | '兼任';
-  maxDuties: number;
-  currentDuties: number;
-  phone?: string;
-  department?: string;
+  teacher_type: 'full_time' | 'part_time';
+  max_slots: number;
+  current_slots: number;
+  is_active: boolean;
 }
 
 export interface Classroom {
@@ -21,23 +20,24 @@ export interface Classroom {
   name: string;
   capacity: number;
   building: string;
-  type: string;
+  floor: number;
+  room_type: 'lecture' | 'regular';
+  is_active: boolean;
 }
 
 export interface Course {
   id: number;
   name: string;
-  // 后端字段映射
-  course_type?: 'public' | 'major';  // 后端原始字段
-  student_count?: number;            // 后端原始字段
-  // 前端展示字段（由后端数据转换）
-  code?: string;
-  type: '公共课' | '专业课';
-  department?: string;
-  studentCount: number;
-  // 排考状态
+  course_type: 'public' | 'major';
+  is_active: boolean;
+  student_count?: number;
+  linked_class_count?: number;
+  linked_classes?: Array<{ class_id: number; class_name: string | null; grade: number }>;
+  dept_assigned_date?: number | null;
+  dept_assigned_time_slot_id?: number | null;
+  needs_ab: boolean;
   schedule_status?: 'scheduled' | 'unscheduled' | 'partial';
-  exam_count?: number;  // 已排考场次
+  exam_count?: number;
 }
 
 export interface Class {
@@ -54,16 +54,16 @@ export interface Class {
 export interface Student {
   id: number;
   name: string;
-  studentId: string;
-  className: string;
-  major: string;
+  student_no: string;
+  class_id: number;
+  class_name: string | null;
+  grade: number | null;
 }
 
 export interface Major {
   id: number;
   name: string;
-  code: string;
-  department: string;
+  created_at?: string;
 }
 
 export interface TimeSlot {
@@ -73,6 +73,8 @@ export interface TimeSlot {
   startTime: string;
   endTime: string;
   dayOfWeek: number;
+  periodId?: number;
+  isContinuous: boolean;
   examDate?: string;
   dateLabel?: string;
 }
@@ -181,9 +183,9 @@ export interface SchedulerConfig {
   // 最大监考天数上限
   max_days: number;
   // 考试起始日期
-  examStartDate?: string;
+  exam_start_date?: string | null;
   // 考试周数
-  examWeeks?: number;
+  exam_weeks?: number;
   // AB卷同专业集中偏好
   ab_major_preference: boolean;
   // AB卷同专业集中人数均衡容忍度

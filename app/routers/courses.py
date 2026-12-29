@@ -14,20 +14,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.crud import course as course_crud
+from app.crud.pagination import read_page
 from app.database import get_db
+from app.schemas.base_pages import AssignedSlotList, CourseListItem, PageWithStats
+from app.schemas.responses import Result
 from app.models.class_ import Class
-from app.models.course import Course
+from app.models.course import Course, CourseType
 from app.models.course_class import CourseClass
 from app.models.exam import Exam
 from app.models.exam_classroom import ExamClassroom
 from app.models.exam_classroom_class import ExamClassroomClass
 from app.models.exam_teacher import ExamTeacher
 from app.schemas.course import CourseClassLink, CourseCreate, CourseResponse, CourseUpdate
+from app.services.data_guard import guard_delete
 
 router = APIRouter()
 
 
-@router.get("/", response_model=dict)
+@router.get("/", response_model=Result[PageWithStats[CourseListItem]])
 async def list_courses(
     db: AsyncSession = Depends(get_db),
     skip: int = Query(0, ge=0),
@@ -38,8 +42,11 @@ async def list_courses(
 ) -> dict:
     """获取课程列表"""
     query = select(Course).options(
-        selectinload(Course.class_links).selectinload(CourseClass.class_),
-        selectinload(Course.exams).selectinload(Exam.time_slot)
+        selectinload(Course.class_links).joinedload(CourseClass.class_),
+        selectinload(Course.exams).joinedload(Exam.time_slot),
+        selectinload(Course.exams)
+        .selectinload(Exam.classroom_assignments)
+        .selectinload(ExamClassroom.class_assignments),
     )
 
     if course_type:
@@ -47,15 +54,12 @@ async def list_courses(
     if search:
         query = query.where(Course.name.ilike(f"%{search}%"))
 
-    count_query = select(func.count()).select_from(query.subquery())
-    count_result = await db.execute(count_query)
-    total = count_result.scalar_one() or 0
-
-    if not all:
-        query = query.offset(skip).limit(limit)
-    query = query.order_by(Course.id)
-    result = await db.execute(query)
-    items = result.scalars().all()
+    total, stats, items = await read_page(
+        db, query, Course.id, skip, limit, all,
+        public=func.count().filter(Course.course_type == CourseType.PUBLIC),
+        major=func.count().filter(Course.course_type == CourseType.MAJOR),
+        needs_ab=func.count().filter(Course.needs_ab),
+    )
 
     data_items = []
     for c in items:
@@ -68,7 +72,6 @@ async def list_courses(
         item["linked_class_count"] = len(c.class_links)
 
         # 计算排考状态：基于课程下各班级是否已被安排考试
-        linked_class_ids = {cl.class_id for cl in c.class_links}
         scheduled_class_ids = set()
         for exam in c.exams:
             if exam.status.value == "scheduled":
@@ -134,8 +137,36 @@ async def list_courses(
     return {
         "code": 0,
         "message": "success",
-        "data": {"total": total, "items": data_items, "skip": skip, "limit": limit},
+        "data": {
+            "total": total,
+            "stats": stats,
+            "items": data_items,
+            "skip": skip,
+            "limit": limit,
+        },
     }
+
+
+@router.get("/assigned-slots", response_model=Result[AssignedSlotList])
+async def assigned_slots(db: AsyncSession = Depends(get_db)) -> dict:
+    """仅列出已启用且有指定时段的公共课，不加载排考和班级明细。"""
+    rows = await db.execute(
+        select(
+            Course.id,
+            Course.name,
+            Course.dept_assigned_date,
+            Course.dept_assigned_time_slot_id,
+            Course.needs_ab,
+        )
+        .where(
+            Course.is_active,
+            Course.course_type == CourseType.PUBLIC,
+            Course.dept_assigned_date.is_not(None),
+            Course.dept_assigned_time_slot_id.is_not(None),
+        )
+        .order_by(Course.id)
+    )
+    return {"code": 0, "message": "success", "data": {"items": rows.mappings().all()}}
 
 
 @router.get("/{course_id}", response_model=dict)
@@ -406,7 +437,7 @@ async def link_class_to_course(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """关联班级到课程"""
-    course = await course_crud.get_or_404(db, course_id)
+    await course_crud.get_or_404(db, course_id)
 
     cls = await db.get(Class, link.class_id)
     if not cls:
@@ -447,6 +478,7 @@ async def unlink_class_from_course(
     if not cc:
         raise HTTPException(status_code=404, detail="关联记录不存在")
 
+    await guard_delete(db, CourseClass, [cc.id])
     await db.delete(cc)
     await db.commit()
 

@@ -3,7 +3,9 @@
 # 常用命令快捷方式
 # =============================================
 
-.PHONY: help dev build up down restart logs ps test lint format migrate clean
+.PHONY: help dev build up down restart logs ps test test-image test-local test-cov test-cov-html lint format migrate clean
+TEST_IMAGE ?= entropia-tests:local
+PYTHON ?= python
 
 # 默认目标：显示帮助信息
 help:
@@ -91,17 +93,20 @@ new-migration:
 # 测试与代码质量
 # --------------------------------------------
 
-# 运行全部测试
-test:
-	docker-compose exec api pytest tests/ -v
+# 测试镜像不加载 API 容器的环境变量或生产数据库连接。
+test-image:
+	docker build --target test -t $(TEST_IMAGE) .
+
+test: test-image
+	docker run --rm --network none $(TEST_IMAGE)
 
 # 运行测试（带覆盖率）
-test-cov:
-	docker-compose exec api pytest tests/ -v --cov=app --cov-report=term-missing
+test-cov: test-image
+	docker run --rm --network none $(TEST_IMAGE) python -m pytest --cov=app --cov-report=term-missing
 
 # 生成HTML覆盖率报告
-test-cov-html:
-	docker-compose exec api pytest tests/ --cov=app --cov-report=html
+test-cov-html: test-image
+	docker run --rm --network none -v "$(CURDIR)/htmlcov:/app/htmlcov" $(TEST_IMAGE) python -m pytest --cov=app --cov-report=html
 
 # 代码检查
 lint:
@@ -118,7 +123,7 @@ format:
 
 # 本地安装依赖
 install:
-	pip install -r requirements.txt
+	$(PYTHON) -m pip install -r requirements-dev.txt
 
 # 本地运行服务
 run-local:
@@ -126,7 +131,7 @@ run-local:
 
 # 本地运行测试
 test-local:
-	pytest tests/ -v --cov=app --cov-report=term-missing
+	$(PYTHON) -m pytest -q
 
 # 本地数据库迁移
 migrate-local:

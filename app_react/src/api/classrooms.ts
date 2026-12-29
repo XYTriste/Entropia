@@ -12,7 +12,7 @@ export interface ClassroomCreate {
   capacity: number;
   building: string;
   floor?: number;
-  type?: string;
+  room_type?: 'regular' | 'lecture';
 }
 
 export interface ClassroomUpdate extends Partial<ClassroomCreate> {}

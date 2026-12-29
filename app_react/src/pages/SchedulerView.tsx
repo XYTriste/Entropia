@@ -1,19 +1,14 @@
-import { useState, useRef, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import {
   Play,
   Settings,
   Cpu,
   Save,
-  Square,
-  CheckCircle2,
-  Clock,
   BookOpen,
   Users,
-  Building2,
   BarChart3,
   ChevronDown,
   Search,
-  AlertTriangle,
   Loader2,
   ChevronRight,
   X,
@@ -24,62 +19,48 @@ import {
 } from 'lucide-react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import WaveProgress from '@/components/WaveProgress';
-import RollingNumber from '@/components/RollingNumber';
+import EngineNotes from '@/components/EngineNotes';
+import { readDraftReview } from '@/api/validation';
+import { requestError } from '@/api/client';
 import { getCourses } from '@/api/courses';
-import { runScheduler, getSchedulerStatus, getSchedulerConfig, saveSchedulerConfig, applyVersion } from '@/api/scheduler';
-import { getExamOverviewMatrix, getScheduleVersions, type OverviewMatrixResponse } from '@/api/results';
-import { generateTimeSlots, getTimeSlots } from '@/api/timeSlots';
-import { useSchedulerStatus } from '@/hooks/useScheduler';
-import type { Course, SchedulerConfig } from '@/types';
+import { getSchedulerConfig, saveSchedulerConfig, type SchedulerRunResponse } from '@/api/scheduler';
+import { Link } from 'react-router-dom';
+import { getExamOverviewMatrix, type OverviewMatrixResponse } from '@/api/results';
+import { usePeriodSelection } from '@/hooks/useTimeSlots';
+import { courseScope, versionKind } from '@/api/versionPolicy';
+import PeriodPicker from '@/components/PeriodPicker';
+import { useSchedulerJob } from '@/hooks/useScheduler';
+import SchedulerProgress from '@/components/SchedulerProgress';
 
 export default function SchedulerView() {
-  // 排考配置状态
-  const [config, setConfig] = useState({
-    strategy: 'all' as 'all' | 'public_only' | 'major_only',
-    fixedProctorsPerRoom: 1,
-    maxSolveTime: 300,
-    maxProctorDays: 3,
-    noCrossDay: true,
-    examStartDate: '',
-    examWeeks: 1,
-  });
-  const [selectedCourses, setSelectedCourses] = useState<number[]>([]);
-  const [isRunning, setIsRunning] = useState(false);
-  const [progress, setProgress] = useState(0);
-  const [logs, setLogs] = useState<string[]>([]);
-  const [showResults, setShowResults] = useState(false);
+  // 仅记录操作员改过的字段，避免任务轮询或重新获取配置时覆盖未保存的输入。
+  const [changes, setConfig] = useState<{
+    strategy?: 'all' | 'public_only' | 'major_only';
+    fixedProctorsPerRoom?: number;
+    maxProctorDays?: number;
+    noCrossDay?: boolean;
+  }>({});
+  const [selection, setSelectedCourses] = useState<number[] | null>(null);
+  const calendar = usePeriodSelection();
+  const { period } = calendar;
+  const task = useSchedulerJob();
+  const { job, status, submit, cancel } = task;
+  const isRunning = task.running || submit.isPending || cancel.isPending;
+  const [hiddenJob, hideJob] = useState<string>();
+  // 最近一次任务可能属于另一批次，旧结果不能覆盖当前选课。
+  const schedulerResult = job && job.period_id === period?.id && !submit.isPending ? job.result : null;
+  const showResults = !!schedulerResult && hiddenJob !== job?.job_id;
   const [showDetailModal, setShowDetailModal] = useState(false);
-  const [confirmModal, setConfirmModal] = useState<{ open: boolean; versionNo: string; versionTime: string }>({
-    open: false,
-    versionNo: '',
-    versionTime: '',
-  });
   const [filterText, setFilterText] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [jobId, setJobId] = useState<string | null>(null);
-  const [dateError, setDateError] = useState(false);
-  const [dateShake, setDateShake] = useState(false);
-  const [errorDialog, setErrorDialog] = useState<{ open: boolean; title: string; message: string }>({
-    open: false,
-    title: '',
-    message: '',
-  });
-  const logEndRef = useRef<HTMLDivElement>(null);
   const queryClient = useQueryClient();
 
-  // 高级配置状态
-  const [advancedConfig, setAdvancedConfig] = useState<{
-    patrol_teacher_count_per_slot_pair: number;
-    enable_max_days_constraint: boolean;
-    ab_major_preference: boolean;
-    ab_major_tolerance: number;
-  }>({
-    patrol_teacher_count_per_slot_pair: 2,
-    enable_max_days_constraint: true,
-    ab_major_preference: false,
-    ab_major_tolerance: 0.15,
-  });
+  const [advancedChanges, setAdvancedConfig] = useState<{
+    patrol_teacher_count_per_slot_pair?: number;
+    enable_max_days_constraint?: boolean;
+    ab_major_preference?: boolean;
+    ab_major_tolerance?: number;
+  }>({});
 
   // 获取课程列表
   const { data: coursesData, isLoading: coursesLoading } = useQuery({
@@ -88,154 +69,47 @@ export default function SchedulerView() {
   });
 
   // 获取排考配置
-  const { data: serverConfig } = useQuery({
+  const configQuery = useQuery({
     queryKey: ['scheduler', 'config'],
     queryFn: getSchedulerConfig,
   });
 
+  const serverConfig = configQuery.data;
+  const config = {
+    strategy: changes.strategy ?? 'all',
+    fixedProctorsPerRoom: changes.fixedProctorsPerRoom ?? serverConfig?.fixed_teachers_per_room ?? 2,
+    maxProctorDays: changes.maxProctorDays ?? serverConfig?.max_days ?? 3,
+    noCrossDay: changes.noCrossDay ?? serverConfig?.enable_day_continuity_constraint ?? true,
+  };
+  const advancedConfig = {
+    patrol_teacher_count_per_slot_pair: serverConfig?.patrol_teacher_count_per_slot_pair ?? 2,
+    enable_max_days_constraint: serverConfig?.enable_max_days_constraint ?? true,
+    ab_major_preference: serverConfig?.ab_major_preference ?? false,
+    ab_major_tolerance: serverConfig?.ab_major_tolerance ?? 0.15,
+    ...advancedChanges,
+  };
+
   // 保存配置 mutation
   const saveConfigMutation = useMutation({
-    mutationFn: (cfg: Partial<SchedulerConfig>) => saveSchedulerConfig(cfg as any),
-    onSuccess: () => {
+    mutationFn: saveSchedulerConfig,
+    onSuccess: saved => {
+      queryClient.setQueryData(['scheduler', 'config'], saved);
+      setConfig({ strategy: config.strategy });
+      setAdvancedConfig({});
       toast.success('配置已保存');
     },
-    onError: () => {
-      toast.error('保存失败');
+    onError: (error) => {
+      toast.error(requestError(error, '保存失败'));
     },
   });
 
-  // 应用版本 mutation
-  const applyVersionMutation = useMutation({
-    mutationFn: (versionId: number) => applyVersion(versionId),
-    onSuccess: (data) => {
-      toast.success('版本已应用，排考结果已更新');
-      setShowResults(false);
-      // 刷新课程列表（排考状态可能变化）
-      queryClient.invalidateQueries({ queryKey: ['courses'] });
-      // 可以添加跳转到结果页面等后续操作
-    },
-    onError: (error: any) => {
-      toast.error(error?.message || '应用失败');
-    },
-  });
-
-  // 轮询排考状态
-  const [schedulerResult, setSchedulerResult] = useState<{
-    version_id: number;
-    exams_scheduled: number;
-    violations: number;
-    solve_time: string;
-  } | null>(null);
-
-  // 监听版本列表变化，当版本被删除时清除 schedulerResult
-  const { data: versionsData } = useQuery({
-    queryKey: ['scheduleVersions'],
-    queryFn: getScheduleVersions,
-  });
-
-  // 预加载时段数据，用于自动推断日期
-  const { data: timeSlotsData } = useQuery({
-    queryKey: ['timeSlots'],
-    queryFn: getTimeSlots,
-  });
-
+  const { selectPeriod } = calendar;
   useEffect(() => {
-    // 当版本列表为空时，清除 schedulerResult 并刷新课程列表
-    if (versionsData && versionsData.length === 0) {
-      setSchedulerResult(null);
-      setShowResults(false);
-      // 刷新课程列表（排考状态可能变化）
-      queryClient.invalidateQueries({ queryKey: ['courses'] });
-    } else if (versionsData && schedulerResult) {
-      // 检查当前 schedulerResult 的 version_id 是否还在版本列表中
-      const versionExists = versionsData.some((v: any) => v.id === schedulerResult.version_id);
-      if (!versionExists) {
-        setSchedulerResult(null);
-        setShowResults(false);
-      }
-    }
-  }, [versionsData]);
-
-  // 自动推断日期：当有生成时段且日期未设置时，自动填充最早日期
-  useEffect(() => {
-    if (timeSlotsData && timeSlotsData.length > 0 && !config.examStartDate) {
-      const generated = timeSlotsData.filter((ts) => ts.examDate);
-      if (generated.length > 0) {
-        const dates = generated.map((ts) => ts.examDate).filter(Boolean) as string[];
-        if (dates.length > 0) {
-          const minDate = dates.sort()[0];
-          const weeks = Math.max(1, Math.floor(generated.length / 20));
-          setConfig((prev) => ({ ...prev, examStartDate: minDate, examWeeks: weeks }));
-        }
-      }
-    }
-  }, [timeSlotsData]);
-  
-  useSchedulerStatus(jobId || undefined, (status) => {
-    if (status.status === 'running') {
-      setLogs((prev) => [...prev, `[${new Date().toLocaleTimeString()}] 排考进行中...`]);
-      setProgress((p) => Math.min(p + 10, 90));
-    } else if (status.status === 'completed' || status.status === 'completed_with_violations') {
-      setIsRunning(false);
-      setShowResults(true);
-      setProgress(100);
-      // 保存排考结果
-      if (status.result) {
-        setSchedulerResult({
-          version_id: status.result.version_id,
-          exams_scheduled: status.result.exams_scheduled,
-          violations: status.result.violations || 0,
-          solve_time: status.result.solve_time,
-        });
-        setLogs((prev) => [
-          ...prev,
-          `[${new Date().toLocaleTimeString()}] 排考完成!`,
-          `[${new Date().toLocaleTimeString()}] 已安排 ${status.result.exams_scheduled} 场考试`,
-          `[${new Date().toLocaleTimeString()}] 耗时 ${status.result.solve_time}`,
-          ...(status.result.violations ? [`[${new Date().toLocaleTimeString()}] ${status.result.violations} 项冲突已自动修复`] : []),
-        ]);
-        // 如果有约束冲突，弹出警告对话框
-        if (status.status === 'completed_with_violations' || !status.result.success) {
-          setErrorDialog({
-            open: true,
-            title: '排考完成但存在约束冲突',
-            message: `排考引擎已完成，但检测到 ${status.result.violations || 0} 项约束冲突（如监考教师不足、教室容量超限等）。请检查排考结果，必要时调整配置后重新排考。`,
-          });
-        }
-      }
-    } else if (status.status === 'failed') {
-      setIsRunning(false);
-      setShowResults(false);
-      setSchedulerResult(null);
-      setLogs((prev) => [...prev, `[${new Date().toLocaleTimeString()}] 排考失败: ${status.error}`]);
-      setErrorDialog({
-        open: true,
-        title: '排考失败',
-        message: status.error || '排考过程中发生未知错误，请检查配置或联系管理员。',
-      });
-    }
-  });
-
-  // 当获取到服务器配置时，更新表单
-  useEffect(() => {
-    if (serverConfig) {
-      setConfig((prev) => ({
-        ...prev,
-        fixedProctorsPerRoom: serverConfig.fixed_teachers_per_room || 1,
-        maxProctorDays: serverConfig.max_days || 3,
-        noCrossDay: serverConfig.enable_day_continuity_constraint ?? true,
-      }));
-      setAdvancedConfig({
-        patrol_teacher_count_per_slot_pair: serverConfig.patrol_teacher_count_per_slot_pair || 2,
-        enable_max_days_constraint: serverConfig.enable_max_days_constraint ?? true,
-        ab_major_preference: serverConfig.ab_major_preference ?? false,
-        ab_major_tolerance: serverConfig.ab_major_tolerance ?? 0.15,
-      });
-    }
-  }, [serverConfig]);
+    if (task.running && job?.period_id) selectPeriod(job.period_id);
+  }, [task.running, job?.period_id, selectPeriod]);
 
   // 转换后端数据为前端格式
-  const courses: Course[] = (coursesData?.items || []).map((c) => ({
+  const courses = (coursesData?.items || []).filter(c => c.is_active !== false).map((c) => ({
     ...c,
     // 后端 course_type (public/major) -> 前端 type (公共课/专业课)
     type: c.course_type === 'public' ? '公共课' : '专业课',
@@ -243,156 +117,74 @@ export default function SchedulerView() {
     studentCount: c.student_count || 0,
   }));
 
-  // 已排考课程 ID 集合（基于 schedule_status）
+  const selectedCourses = selection ?? courses.map(c => c.id);
+  const scope = courseScope(courses, selectedCourses, config.strategy === 'all');
   const scheduledCourseIds = new Set<number>(
     courses.filter((c) => c.schedule_status === 'scheduled').map((c) => c.id)
   );
 
-  useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [logs]);
-
-  // 生成时段 mutation
-  const generateSlotsMutation = useMutation({
-    mutationFn: () => generateTimeSlots(config.examStartDate, config.examWeeks),
-    onSuccess: (data) => {
-      toast.success(`成功生成 ${data.length} 个考试时段`);
-    },
-    onError: (error: any) => {
-      toast.error(error?.response?.data?.message || '生成时段失败');
-    },
-  });
-
-  // 开始排考
-  const runSchedulerMutation = useMutation({
-    mutationFn: () => runScheduler({
-      course_ids: selectedCourses,
-      strategy: config.strategy === 'all' ? 'full' : config.strategy,
-      fixed_teachers_per_room: config.fixedProctorsPerRoom as 1 | 2 | 3,
-      enable_max_days_constraint: advancedConfig.enable_max_days_constraint,
-      enable_day_continuity_constraint: config.noCrossDay,
-      max_days: config.maxProctorDays,
-      exam_start_date: config.examStartDate || undefined,
-      exam_weeks: config.examWeeks,
-      ab_major_preference: advancedConfig.ab_major_preference,
-      ab_major_tolerance: advancedConfig.ab_major_tolerance,
-    }),
-    onSuccess: (data) => {
-      setJobId(data.job_id);
-    },
-    onError: (error: any) => {
-      setIsRunning(false);
-      setShowResults(false);
-      setSchedulerResult(null);
-      const msg = error?.response?.data?.message || error?.message || '启动排考失败';
-      setErrorDialog({
-        open: true,
-        title: '排考失败',
-        message: msg,
-      });
-    },
-  });
-
-  const validateDate = (): boolean => {
-    if (!config.examStartDate) {
-      setDateError(true);
-      setDateShake(true);
-      setTimeout(() => setDateShake(false), 500);
-      toast.error('请先选择考试起始日期');
-      return false;
-    }
-    const d = new Date(config.examStartDate);
-    if (d.getDay() !== 1) {
-      setDateError(true);
-      setDateShake(true);
-      setTimeout(() => setDateShake(false), 500);
-      toast.error('考试起始日期必须是周一');
-      return false;
-    }
-    setDateError(false);
-    return true;
-  };
-
-  const handleStart = async () => {
+  const handleStart = () => {
+    if (task.disabled || showResults || saveConfigMutation.isPending) return;
     if (selectedCourses.length === 0) {
       toast.warning('请先选择要排考的课程');
       return;
     }
-    if (!validateDate()) {
+    if (!period || calendar.error) {
+      toast.warning('请先选择或生成考试批次。');
       return;
     }
 
-    setIsRunning(true);
-    setProgress(10);
-    setLogs([`${new Date().toLocaleTimeString()} 正在启动排考引擎...`]);
-    setShowResults(false);
-
-    // 如果没有生成时段，先自动生成
-    const hasGeneratedSlots = timeSlotsData?.some((ts) => ts.examDate) ?? false;
-    if (!hasGeneratedSlots) {
-      try {
-        await generateTimeSlots(config.examStartDate, config.examWeeks);
-        toast.success('时段生成成功，开始排考...');
-        queryClient.invalidateQueries({ queryKey: ['timeSlots'] });
-      } catch (err: any) {
-        setIsRunning(false);
-        setErrorDialog({
-          open: true,
-          title: '生成时段失败',
-          message: err?.response?.data?.message || '无法生成考试时段，请检查日期配置',
-        });
-        return;
-      }
+    if (advancedConfig.patrol_teacher_count_per_slot_pair !== serverConfig?.patrol_teacher_count_per_slot_pair
+      || advancedConfig.ab_major_preference !== serverConfig?.ab_major_preference
+      || advancedConfig.ab_major_tolerance !== serverConfig?.ab_major_tolerance) {
+      toast.warning('请先保存已修改的巡考人数和 AB 卷配置。');
+      return;
     }
-
-    runSchedulerMutation.mutate();
-  };
-
-  const handleStop = () => {
-    setIsRunning(false);
-    setJobId(null);
-    toast.info('排考已停止');
+    setShowDetailModal(false);
+    task.start({
+      course_ids: scope,
+      period_id: period.id,
+      strategy: config.strategy === 'all' ? 'full' : config.strategy,
+      fixed_teachers_per_room: config.fixedProctorsPerRoom as 1 | 2,
+      enable_max_days_constraint: advancedConfig.enable_max_days_constraint,
+      enable_day_continuity_constraint: config.noCrossDay,
+      max_days: config.maxProctorDays,
+      exam_start_date: period.start_date,
+      exam_weeks: period.weeks,
+    });
   };
 
   const handleSaveConfig = () => {
     saveConfigMutation.mutate({
+      patrol_group_rules: serverConfig?.patrol_group_rules,
+      classroom_priority_rules: serverConfig?.classroom_priority_rules,
       fixed_teachers_per_room: config.fixedProctorsPerRoom,
       patrol_teacher_count_per_slot_pair: advancedConfig.patrol_teacher_count_per_slot_pair,
       enable_max_days_constraint: advancedConfig.enable_max_days_constraint,
       enable_day_continuity_constraint: config.noCrossDay,
       max_days: config.maxProctorDays,
-      exam_start_date: config.examStartDate || undefined,
-      exam_weeks: config.examWeeks,
+      exam_start_date: period?.start_date ?? serverConfig?.exam_start_date,
+      exam_weeks: period?.weeks ?? serverConfig?.exam_weeks,
       ab_major_preference: advancedConfig.ab_major_preference,
       ab_major_tolerance: advancedConfig.ab_major_tolerance,
     });
   };
 
-  const handleGenerateSlots = () => {
-    if (!config.examStartDate) {
-      toast.warning('请先选择考试起始日期');
-      return;
-    }
-    generateSlotsMutation.mutate();
-  };
-
   const filteredCourses = courses.filter((c) =>
-    c.name.toLowerCase().includes(filterText.toLowerCase()) ||
-    c.code.toLowerCase().includes(filterText.toLowerCase())
+    c.name.toLowerCase().includes(filterText.toLowerCase())
   );
 
   const toggleCourse = (id: number) => {
-    setSelectedCourses((prev) =>
-      prev.includes(id) ? prev.filter((c) => c !== id) : [...prev, id]
-    );
+    setSelectedCourses(selectedCourses.includes(id)
+      ? selectedCourses.filter(c => c !== id) : [...selectedCourses, id]);
   };
 
+  const allVisibleSelected = filteredCourses.length > 0 && filteredCourses.every(c => selectedCourses.includes(c.id));
   const toggleAll = () => {
-    if (selectedCourses.length === filteredCourses.length) {
-      setSelectedCourses([]);
-    } else {
-      setSelectedCourses(filteredCourses.map((c) => c.id));
-    }
+    const visibleIds = new Set(filteredCourses.map(c => c.id));
+    setSelectedCourses(allVisibleSelected
+      ? selectedCourses.filter(id => !visibleIds.has(id))
+      : [...new Set([...selectedCourses, ...visibleIds])]);
   };
 
   return (
@@ -408,9 +200,40 @@ export default function SchedulerView() {
           </div>
           <span className="status-badge-info self-start sm:self-auto">
             <Settings size={12} />
-            OR-Tools CP-SAT
+            {scope === null ? '全量排考' : '局部排考'} · 先生成草稿
           </span>
         </div>
+
+        {status.isPending && !submit.isPending && <p className="mb-4 text-sm" role="status">正在核对最近一次排考任务…</p>}
+        {submit.isPending && <p className="mb-4 text-sm" role="status">正在提交批次 #{submit.variables.period_id} 的排考任务…</p>}
+        {status.isError && (
+          <div role="alert" className="mb-4 text-sm text-amber-700 dark:text-amber-300">
+            {requestError(status.error, job ? '任务状态更新中断，显示上次读取的进度。' : '无法读取最近一次任务。')} 请核对状态，避免重复提交。
+            <button type="button" className="ml-2 underline" onClick={() => status.refetch()}>重新查询</button>
+          </div>
+        )}
+        {task.unresolved && (
+          <div role="alert" className="mb-4 text-sm text-amber-700 dark:text-amber-300">
+            {requestError(submit.error, task.retryRequest ? '暂时无法确认任务是否已提交。' : '提交被拒绝，请核对批次、课程和参数。')}
+            {task.retryRequest && (
+              <>
+                请先核对批次 #{task.retryRequest.period_id}。重试将沿用原请求和提交编号。
+                <button type="button" className="mx-2 underline" disabled={task.running || status.isFetching}
+                  onClick={() => task.retrySubmission()}>重试原请求</button>
+                <button type="button" className="underline" disabled={status.isFetching}
+                  onClick={() => status.refetch()}>核对最近任务</button>
+              </>
+            )}
+          </div>
+        )}
+        {cancel.isError && task.running && (
+          <p role="alert" className="mb-4 text-sm text-amber-700 dark:text-amber-300">
+            {requestError(cancel.error, '尚未确认取消，正在核对任务状态。')}
+          </p>
+        )}
+        {job && !submit.isPending && (
+          <SchedulerProgress job={job} periodId={period?.id} cancelling={cancel.isPending} onCancel={task.stop} />
+        )}
 
         <div className="grid grid-cols-1 lg:grid-cols-[1.2fr_1fr] gap-4 md:gap-6">
           {/* Left: Config Panel */}
@@ -421,80 +244,39 @@ export default function SchedulerView() {
                 排考配置
               </h2>
 
-              <div className="space-y-5">
+              {configQuery.isError && (
+                <p role="alert" className="text-sm text-red-700 dark:text-red-300">
+                  排考配置读取失败。
+                  <button className="underline" onClick={() => configQuery.refetch()}>重试读取</button>
+                </p>
+              )}
+              <fieldset className="space-y-5 min-w-0"
+                disabled={isRunning || !serverConfig || configQuery.isError || saveConfigMutation.isPending}>
                 <div>
                   <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-2">排考策略</label>
                   <div className="relative">
                     <select
                       value={config.strategy}
-                      onChange={(e) => setConfig({ ...config, strategy: e.target.value })}
+                      onChange={(e) => setConfig({ ...changes, strategy: e.target.value as typeof config.strategy })}
                       className="form-input-glass rounded-xl appearance-none w-full pr-10"
                     >
-                      <option value="all">全部分配</option>
-                      <option value="public_only">只分公共课</option>
-                      <option value="major_only">只分专业课</option>
+                      <option value="all">全部已选课程</option>
+                      <option value="public_only">已选课程中的公共课</option>
+                      <option value="major_only">已选课程中的专业课</option>
                     </select>
                     <ChevronDown size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-[#C8CDD3] dark:text-[#484F58] pointer-events-none" />
                   </div>
                 </div>
 
-                <div>
-                  <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-2">考试起始日期</label>
-                  <input
-                    type="date"
-                    value={config.examStartDate}
-                    onChange={(e) => {
-                      setConfig({ ...config, examStartDate: e.target.value });
-                      setDateError(false);
-                    }}
-                    className={`form-input-glass rounded-xl w-full transition-all ${
-                      dateError ? 'border-red-400 dark:border-red-500 ring-2 ring-red-200 dark:ring-red-900/50' : ''
-                    } ${dateShake ? 'animate-shake' : ''}`}
-                  />
-                  {dateError && (
-                    <p className="mt-1 text-xs text-red-500">起始日期必须是周一</p>
-                  )}
-                </div>
-
-                <div className="flex gap-3">
-                  <div className="flex-1">
-                    <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-2">考试周数</label>
-                    <div className="relative">
-                      <select
-                        value={config.examWeeks}
-                        onChange={(e) => setConfig({ ...config, examWeeks: Number(e.target.value) })}
-                        className="form-input-glass rounded-xl appearance-none w-full pr-10"
-                      >
-                        {[1, 2, 3, 4].map((n) => (
-                          <option key={n} value={n}>{n} 周</option>
-                        ))}
-                      </select>
-                      <ChevronDown size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-[#C8CDD3] pointer-events-none" />
-                    </div>
-                  </div>
-                  <div className="flex-1 flex items-end">
-                    <button
-                      onClick={handleGenerateSlots}
-                      disabled={generateSlotsMutation.isPending || !config.examStartDate}
-                      className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-white/60 dark:bg-[#21262D]/80 hover:bg-[#D4A373]/10 text-[#8C959F] dark:text-[#8B949E] hover:text-[#D4A373] rounded-xl text-sm font-medium transition-all disabled:opacity-50"
-                    >
-                      {generateSlotsMutation.isPending ? (
-                        <Loader2 size={14} className="animate-spin" />
-                      ) : (
-                        <Clock size={14} />
-                      )}
-                      生成时段
-                    </button>
-                  </div>
-                </div>
-
+                <PeriodPicker selection={calendar} disabled={isRunning} />
+                <p className="text-xs opacity-80">局部排考默认只生成预览。同批次已有生效版本时，可保留其他课程和已锁定的考试，形成完整派生版本。</p>
                 <div>
                   <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-2">每教室固定监考人数</label>
                   <div className="flex gap-3">
-                    {[1, 2, 3].map((n) => (
+                    {[1, 2].map((n) => (
                       <button
                         key={n}
-                        onClick={() => setConfig({ ...config, fixedProctorsPerRoom: n })}
+                        onClick={() => setConfig({ ...changes, fixedProctorsPerRoom: n })}
                         className={`flex-1 py-2.5 rounded-xl text-sm font-medium transition-all ${
                           config.fixedProctorsPerRoom === n
                             ? 'bg-[#D4A373] text-white shadow-lg shadow-[#D4A373]/20'
@@ -508,22 +290,12 @@ export default function SchedulerView() {
                 </div>
 
                 <div>
-                  <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-2">最大求解时间 (秒)</label>
-                  <input
-                    type="number"
-                    value={config.maxSolveTime}
-                    onChange={(e) => setConfig({ ...config, maxSolveTime: Number(e.target.value) })}
-                    className="form-input-glass rounded-xl w-full"
-                  />
-                </div>
-
-                <div>
                   <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-2">最大监考天数</label>
                   <div className="flex items-center gap-3">
                     <div className="relative flex-1">
                       <select
                         value={config.maxProctorDays}
-                        onChange={(e) => setConfig({ ...config, maxProctorDays: Number(e.target.value) })}
+                        onChange={(e) => setConfig({ ...changes, maxProctorDays: Number(e.target.value) })}
                         className="form-input-glass rounded-xl appearance-none w-full pr-10"
                       >
                         {[1, 2, 3, 4, 5].map((n) => (
@@ -538,7 +310,7 @@ export default function SchedulerView() {
                           type="checkbox"
                           checked={advancedConfig.enable_max_days_constraint}
                           onChange={(e) => setAdvancedConfig({
-                            ...advancedConfig,
+                            ...advancedChanges,
                             enable_max_days_constraint: e.target.checked,
                           })}
                           className="sr-only peer"
@@ -553,7 +325,7 @@ export default function SchedulerView() {
                   </div>
                   <p className="mt-1.5 flex items-start gap-1 text-xs text-[#8C959F] dark:text-[#8B949E]">
                     <Info size={12} className="shrink-0 mt-0.5" />
-                    限制每位教师的最大监考天数，包含固定监考和流动监考
+                  引擎可能放宽天数，跨周和巡考天数需另行核对。
                   </p>
                 </div>
 
@@ -562,7 +334,7 @@ export default function SchedulerView() {
                     <input
                       type="checkbox"
                       checked={config.noCrossDay}
-                      onChange={(e) => setConfig({ ...config, noCrossDay: e.target.checked })}
+                      onChange={(e) => setConfig({ ...changes, noCrossDay: e.target.checked })}
                       className="sr-only peer"
                     />
                     <div className="w-11 h-6 bg-[#E5E7EB] dark:bg-[#30363D] rounded-full peer transition-all peer-checked:bg-[#D4A373]" />
@@ -590,13 +362,13 @@ export default function SchedulerView() {
                     <div className="mt-4 space-y-4 pl-4 border-l-2 border-[#D4A373]/20">
                       <div>
                         <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-2">
-                          每时段流动监考人数
+                        每半天流动监考人数
                         </label>
                         <div className="relative">
                           <select
                             value={advancedConfig.patrol_teacher_count_per_slot_pair}
                             onChange={(e) => setAdvancedConfig({
-                              ...advancedConfig,
+                              ...advancedChanges,
                               patrol_teacher_count_per_slot_pair: Number(e.target.value),
                             })}
                             className="form-input-glass rounded-xl appearance-none w-full pr-10"
@@ -620,7 +392,7 @@ export default function SchedulerView() {
                             type="checkbox"
                             checked={advancedConfig.ab_major_preference}
                             onChange={(e) => setAdvancedConfig({
-                              ...advancedConfig,
+                              ...advancedChanges,
                               ab_major_preference: e.target.checked,
                             })}
                             className="sr-only peer"
@@ -645,7 +417,7 @@ export default function SchedulerView() {
                             step={5}
                             value={Math.round(advancedConfig.ab_major_tolerance * 100)}
                             onChange={(e) => setAdvancedConfig({
-                              ...advancedConfig,
+                              ...advancedChanges,
                               ab_major_tolerance: Number(e.target.value) / 100,
                             })}
                             className="w-full accent-[#D4A373]"
@@ -663,7 +435,7 @@ export default function SchedulerView() {
                 <div className="flex gap-3 pt-2">
                   <button
                     onClick={handleSaveConfig}
-                    disabled={saveConfigMutation.isPending}
+                    disabled={!serverConfig || isRunning || saveConfigMutation.isPending}
                     className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 bg-white/60 dark:bg-[#21262D]/80 hover:bg-[#D4A373]/10 text-[#8C959F] dark:text-[#8B949E] hover:text-[#D4A373] rounded-xl text-sm font-medium transition-all disabled:opacity-50"
                   >
                     {saveConfigMutation.isPending ? (
@@ -675,127 +447,19 @@ export default function SchedulerView() {
                   </button>
                   <button
                     onClick={handleStart}
-                    disabled={isRunning || selectedCourses.length === 0 || runSchedulerMutation.isPending}
+                    disabled={!serverConfig || !period || Boolean(calendar.error) || saveConfigMutation.isPending || task.disabled || selectedCourses.length === 0 || showResults}
                     className="flex-[2] btn-amber flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    {runSchedulerMutation.isPending ? (
+                    {isRunning ? (
                       <Loader2 size={14} className="animate-spin" />
                     ) : (
                       <Play size={14} />
                     )}
-                    {isRunning ? '排考进行中...' : '开始自动排考'}
+                    {submit.isPending ? '正在提交…' : task.running ? '排考任务进行中' : '生成排考草稿'}
                   </button>
                 </div>
-              </div>
+              </fieldset>
             </div>
-
-            {/* Progress Panel */}
-            {(isRunning || showResults) && (
-              <div className="glass-card rounded-3xl p-6 transition-all duration-500">
-                <h2 className="font-display text-base font-medium text-[#1F2328] dark:text-[#E6EDF3] mb-4 flex items-center gap-2">
-                  <Clock size={16} className="text-[#D4A373]" />
-                  排考进度
-                </h2>
-
-                <WaveProgress progress={progress} width={380} height={50} />
-
-                {/* Log Area */}
-                <div
-                  className="mt-4 bg-[#1F2328] rounded-2xl p-4 overflow-y-auto font-mono text-xs"
-                  style={{ maxHeight: 200 }}
-                >
-                  {logs.map((log, i) => (
-                    <div
-                      key={i}
-                      className={`mb-1 ${
-                        log.includes('冲突') || log.includes('Error')
-                          ? 'text-[#C27A63]'
-                          : log.includes('完成')
-                          ? 'text-[#6B9B8A]'
-                          : 'text-[#8C959F] dark:text-[#8B949E]'
-                      }`}
-                    >
-                      <span className="text-[#C8CDD3] dark:text-[#484F58]/50">{log.slice(0, 10)}</span>
-                      <span className="ml-2">{log.slice(11)}</span>
-                    </div>
-                  ))}
-                  <div ref={logEndRef} />
-                </div>
-
-                {isRunning && (
-                  <button
-                    onClick={handleStop}
-                    className="mt-4 w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-[#C27A63]/10 hover:bg-[#C27A63]/20 text-[#C27A63] rounded-xl text-sm font-medium transition-all"
-                  >
-                    <Square size={14} />
-                    停止排考
-                  </button>
-                )}
-
-                {/* Result Card */}
-                {showResults && !isRunning && (
-                  <div className="mt-4 glass-card rounded-2xl p-5 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <h3 className="font-display text-sm font-medium text-[#1F2328] dark:text-[#E6EDF3]">排考任务结果</h3>
-                      <span className={schedulerResult && schedulerResult.violations > 0 ? 'status-badge-warning' : 'status-badge-success'}>
-                        {schedulerResult && schedulerResult.violations > 0 ? <AlertTriangle size={12} /> : <CheckCircle2 size={12} />}
-                        {schedulerResult && schedulerResult.violations > 0 ? '存在冲突' : '已完成'}
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-3">
-                      <div className="bg-[#F9FAFB] dark:bg-[#21262D] rounded-xl p-3 flex items-center gap-3">
-                        <div className="w-8 h-8 rounded-lg bg-[#6B9B8A]/10 flex items-center justify-center">
-                          <CheckCircle2 size={16} className="text-[#6B9B8A]" />
-                        </div>
-                        <div>
-                          <div className="text-xs text-[#8C959F] dark:text-[#8B949E]">排考状态</div>
-                          <div className="text-sm font-medium text-[#6B9B8A]">
-                            {schedulerResult && schedulerResult.violations > 0 ? '部分完成' : '成功完成'}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="bg-[#F9FAFB] dark:bg-[#21262D] rounded-xl p-3 flex items-center gap-3">
-                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center ${schedulerResult && schedulerResult.violations > 0 ? 'bg-[#C27A63]/10' : 'bg-[#6B9B8A]/10'}`}>
-                          <AlertTriangle size={16} className={schedulerResult && schedulerResult.violations > 0 ? 'text-[#C27A63]' : 'text-[#6B9B8A]'} />
-                        </div>
-                        <div>
-                          <div className="text-xs text-[#8C959F] dark:text-[#8B949E]">冲突错误</div>
-                          <div className={`text-sm font-medium ${schedulerResult && schedulerResult.violations > 0 ? 'text-[#C27A63]' : 'text-[#6B9B8A]'}`}>
-                            {schedulerResult ? (schedulerResult.violations > 0 ? `${schedulerResult.violations} 项冲突已自动修复` : '无冲突') : '-'}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="bg-[#F9FAFB] dark:bg-[#21262D] rounded-xl p-3 flex items-center gap-3">
-                        <div className="w-8 h-8 rounded-lg bg-[#6395C3]/10 flex items-center justify-center">
-                          <Clock size={16} className="text-[#6395C3]" />
-                        </div>
-                        <div>
-                          <div className="text-xs text-[#8C959F] dark:text-[#8B949E]">求解耗时</div>
-                          <div className="text-sm font-medium text-[#1F2328] dark:text-[#E6EDF3]">
-                            {schedulerResult?.solve_time || '-'}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="bg-[#F9FAFB] dark:bg-[#21262D] rounded-xl p-3 flex items-center gap-3">
-                        <div className="w-8 h-8 rounded-lg bg-[#D4A373]/10 flex items-center justify-center">
-                          <BarChart3 size={16} className="text-[#D4A373]" />
-                        </div>
-                        <div>
-                          <div className="text-xs text-[#8C959F] dark:text-[#8B949E]">安排场次</div>
-                          <div className="text-sm font-medium text-[#1F2328] dark:text-[#E6EDF3]">
-                            {schedulerResult ? `${schedulerResult.exams_scheduled} 场` : '-'}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
           </div>
 
           {/* Right: Course Selection + Results */}
@@ -825,10 +489,10 @@ export default function SchedulerView() {
                       />
                     </div>
                     <button
-                      onClick={toggleAll}
+                      disabled={isRunning} onClick={toggleAll}
                       className="px-3 py-2 text-xs text-[#8C959F] dark:text-[#8B949E] hover:text-[#D4A373] bg-white/60 dark:bg-[#21262D]/80 hover:bg-[#D4A373]/5 rounded-xl transition-all"
                     >
-                      {selectedCourses.length === filteredCourses.length ? '取消全选' : '全选'}
+                      {allVisibleSelected ? '取消全选' : '全选'}
                     </button>
                   </div>
                 </div>
@@ -845,7 +509,7 @@ export default function SchedulerView() {
                           {filteredCourses.map((course) => (
                             <tr
                               key={course.id}
-                              onClick={() => toggleCourse(course.id)}
+                              onClick={() => !isRunning && toggleCourse(course.id)}
                               className={`data-table-row cursor-pointer ${
                                 selectedCourses.includes(course.id) ? 'bg-[#D4A373]/5' : ''
                               }`}
@@ -853,6 +517,7 @@ export default function SchedulerView() {
                               <td className="px-6 py-2.5 w-10">
                                 <input
                                   type="checkbox"
+                                  disabled={isRunning}
                                   checked={selectedCourses.includes(course.id)}
                                   onChange={() => {}}
                                   className="rounded border-[#C8CDD3] dark:border-[#484F58] text-[#D4A373] focus:ring-[#D4A373]/20"
@@ -890,52 +555,21 @@ export default function SchedulerView() {
             )}
 
             {/* Results Panel */}
-            {showResults && (
-              <div className="glass-card rounded-3xl p-6 space-y-5">
-                <div className="flex items-center justify-between">
-                  <h2 className="font-display text-base font-medium text-[#1F2328] dark:text-[#E6EDF3] flex items-center gap-2">
-                    <CheckCircle2 size={16} className="text-[#6B9B8A]" />
-                    排考结果
-                  </h2>
-                  <span className={schedulerResult && schedulerResult.violations > 0 ? 'status-badge-warning' : 'status-badge-success'}>
-                    {schedulerResult && schedulerResult.violations > 0 ? <AlertTriangle size={12} /> : <CheckCircle2 size={12} />}
-                    {schedulerResult && schedulerResult.violations > 0 ? '部分完成' : '成功'}
-                  </span>
-                </div>
+            {showResults && schedulerResult && (
+              <div className="glass-card rounded-3xl p-6 space-y-5" aria-live="polite">
+                <h2 className="font-display text-base font-medium">{resultTitle(schedulerResult)}</h2>
+                <p className="text-sm">{schedulerResult.period_id ? `批次 #${schedulerResult.period_id}` : '历史版本'} · {versionKind(schedulerResult.kind)} · 当前修订 {schedulerResult.revision ?? '未知'}</p>
+                <p className="text-sm">
+                  {schedulerResult.success ? '引擎已完成计算' : '引擎报告排考异常，可能存在缺项'}。
+                  已安排 {schedulerResult.exams_scheduled} 场考试，用时 {schedulerResult.solve_time}。
+                </p>
+                {schedulerResult.block_reason && <p className="text-sm text-amber-700 dark:text-amber-300">{schedulerResult.block_reason}</p>}
+                <EngineNotes review={readDraftReview(schedulerResult)} />
 
-                {/* Result Stats */}
-                <div className="grid grid-cols-2 gap-3">
-                  {[
-                    { label: '已安排考试', value: 156, icon: BookOpen, color: '#D4A373' },
-                    { label: '使用教室', value: 32, icon: Building2, color: '#6395C3' },
-                    { label: '参与教师', value: 48, icon: Users, color: '#6B9B8A' },
-                    { label: '流动监考组', value: 6, icon: BarChart3, color: '#9C81AF' },
-                  ].map((stat, i) => {
-                    const Icon = stat.icon;
-                    return (
-                      <div
-                        key={i}
-                        className="glass-card rounded-2xl p-4 flex items-center gap-3"
-                      >
-                        <div
-                          className="w-10 h-10 rounded-xl flex items-center justify-center"
-                          style={{ backgroundColor: `${stat.color}12` }}
-                        >
-                          <Icon size={18} style={{ color: stat.color }} />
-                        </div>
-                        <div>
-                          <div className="font-display text-xl font-semibold text-[#1F2328] dark:text-[#E6EDF3]">
-                            <RollingNumber target={stat.value} />
-                          </div>
-                          <div className="text-xs text-[#8C959F] dark:text-[#8B949E]">{stat.label}</div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {/* Result Actions */}
-                <div className="flex gap-3">
+                <Link className="block text-sm underline" to={`/results?version=${schedulerResult.version_id}`}>
+                  查看版本和发布条件
+                </Link>
+                <div className="flex gap-2 flex-wrap">
                   <button
                     className="flex-1 btn-amber text-sm flex items-center justify-center gap-2"
                     onClick={() => setShowDetailModal(true)}
@@ -943,27 +577,9 @@ export default function SchedulerView() {
                     <BarChart3 size={14} />
                     查看详细结果
                   </button>
-                  <button
-                    className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 bg-white/60 dark:bg-[#21262D]/80 hover:bg-[#6B9B8A]/10 text-[#8C959F] dark:text-[#8B949E] hover:text-[#6B9B8A] rounded-xl text-sm font-medium transition-all"
-                    onClick={() => {
-                      if (schedulerResult?.version_id) {
-                        // 获取当前中国时区时间
-                        const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
-                        setConfirmModal({
-                          open: true,
-                          versionNo: `V${schedulerResult.version_id}`,
-                          versionTime: now,
-                        });
-                      }
-                    }}
-                    disabled={applyVersionMutation.isPending || !schedulerResult?.version_id}
-                  >
-                    {applyVersionMutation.isPending ? (
-                      <Loader2 size={14} className="animate-spin" />
-                    ) : (
-                      <CheckCircle2 size={14} />
-                    )}
-                    应用此版本
+                  <button type="button" onClick={() => hideJob(job?.job_id)}
+                    className="rounded-xl px-4 py-2 text-sm border border-current">
+                    返回选课
                   </button>
                 </div>
               </div>
@@ -972,169 +588,68 @@ export default function SchedulerView() {
         </div>
       </div>
 
-      {/* 错误弹窗 */}
-      {errorDialog.open && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center">
-          <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={() => setErrorDialog({ ...errorDialog, open: false })} />
-          <div className="relative glass-card rounded-3xl p-6 w-[420px] max-w-[90vw]">
-            <div className="flex items-center gap-2 mb-4">
-              <div className="w-8 h-8 rounded-full bg-[#C27A63]/10 flex items-center justify-center">
-                <AlertTriangle size={16} className="text-[#C27A63]" />
-              </div>
-              <h3 className="font-display text-lg font-medium text-[#1F2328] dark:text-[#E6EDF3]">
-                {errorDialog.title}
-              </h3>
-            </div>
-            <p className="text-sm text-[#8C959F] dark:text-[#8B949E] mb-6 leading-relaxed">
-              {errorDialog.message}
-            </p>
-            <button
-              onClick={() => setErrorDialog({ ...errorDialog, open: false })}
-              className="w-full px-4 py-2.5 bg-[#D4A373] hover:bg-[#c49463] text-white rounded-xl text-sm font-medium transition-all"
-            >
-              知道了
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* 确认应用版本对话框 */}
-      {confirmModal.open && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center">
-          <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={() => setConfirmModal({ ...confirmModal, open: false })} />
-          <div className="relative glass-card rounded-3xl p-6 w-[400px] max-w-[90vw]">
-            <h3 className="font-display text-lg font-medium text-[#1F2328] dark:text-[#E6EDF3] mb-4">
-              确认应用版本
-            </h3>
-            <p className="text-sm text-[#8C959F] dark:text-[#8B949E] mb-6">
-              确定要应用此版本 <span className="font-medium text-[#1F2328] dark:text-[#E6EDF3]">{confirmModal.versionNo}</span> 吗？<br />
-              排考时间：{confirmModal.versionTime}
-            </p>
-            <p className="text-xs text-[#C27A63] mb-6">
-              应用后，当前排考结果将被覆盖。
-            </p>
-            <div className="flex gap-3">
-              <button
-                onClick={() => setConfirmModal({ ...confirmModal, open: false })}
-                className="flex-1 px-4 py-2.5 bg-white/60 dark:bg-[#21262D]/80 text-[#8C959F] dark:text-[#8B949E] rounded-xl text-sm font-medium transition-all hover:bg-[#F3F4F6] dark:hover:bg-[#30363D]"
-              >
-                取消
-              </button>
-              <button
-                onClick={() => {
-                  setConfirmModal({ ...confirmModal, open: false });
-                  if (schedulerResult?.version_id) {
-                    applyVersionMutation.mutate(schedulerResult.version_id);
-                  }
-                }}
-                className="flex-1 px-4 py-2.5 bg-[#6B9B8A] hover:bg-[#5A8A79] text-white rounded-xl text-sm font-medium transition-all"
-              >
-                确认应用
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* 详细结果对话框 */}
       <ScheduleDetailModal
         open={showDetailModal}
         onClose={() => setShowDetailModal(false)}
-        versionId={schedulerResult?.version_id}
+        result={schedulerResult}
       />
     </div>
   );
 }
 
+function resultTitle(result: NonNullable<SchedulerRunResponse['result']>) {
+  const status = { draft: '排考草稿', published: '已发布版本', archived: '归档版本' };
+  return status[result.status] + ' ' + result.version_no;
+}
+
 // 详细结果对话框组件
-function ScheduleDetailModal({ open, onClose, versionId }: { open: boolean; onClose: () => void; versionId?: number }) {
+function ScheduleDetailModal({ open, onClose, result }: {
+  open: boolean;
+  onClose: () => void;
+  result: SchedulerRunResponse['result'];
+}) {
+  const versionId = result?.version_id;
   const [expandedSlots, setExpandedSlots] = useState<Set<string>>(new Set());
 
-  const { data: matrixData, isLoading } = useQuery<OverviewMatrixResponse>({
+  const { data: matrixData, isLoading, isError } = useQuery<OverviewMatrixResponse>({
     queryKey: ['scheduleDetailMatrix', versionId],
     queryFn: () => getExamOverviewMatrix(versionId),
-    enabled: open,
+    enabled: open && Boolean(versionId),
   });
 
   // 按日期和时段组织数据
   const slotsData = useMemo(() => {
     if (!matrixData?.matrix) return [];
 
-    const slots: Array<{
-      key: string;
-      dayName: string;
-      slotCode: string;
-      timeRange: string;
-      dateLabel?: string;
-      exams: Array<{
-        courseName: string;
-        courseType: string;
-        examLabel: string;
-        classroomName: string;
-        capacity: number;
-        totalStudents: number;
-        classNames: string[];
-        teacherNames: string[];
-      }>;
-    }> = [];
-
-    const slotOrder = ['T1', 'T2', 'T3', 'T4'];
-    // 矩阵键现在是 ISO 日期字符串，按字典序排序即日期序
-    const dateKeys = Object.keys(matrixData.matrix).sort();
-
-    dateKeys.forEach((dateKey) => {
-      const dayData = matrixData.matrix[dateKey];
-      if (!dayData) return;
-      slotOrder.forEach((slot) => {
-        const exams = dayData[slot] || [];
-        if (exams.length > 0) {
-          // 将所有考试按教室分组
-          const classroomMap = new Map<string, any>();
-
-          exams.forEach((exam: any) => {
-            exam.classrooms?.forEach((cr: any) => {
-              const key = cr.classroom_name;
-              if (!classroomMap.has(key)) {
-                // 筛选该教室的固定监考老师：role=fixed 且 classroom_name 匹配
-                const fixedTeachers = (exam.teachers || [])
-                  .filter((t: any) => t.role === 'fixed' && t.classroom_name === cr.classroom_name)
-                  .map((t: any) => t.teacher_name);
-
-                classroomMap.set(key, {
-                  ...exam,
-                  courseName: exam.course_name,
-                  classroomName: cr.classroom_name,
-                  capacity: cr.capacity,
-                  totalStudents: cr.total_students,
-                  classNames: cr.classes?.map((c: any) => c.class_name) || [],
-                  teacherNames: fixedTeachers,
-                });
-              }
-            });
-          });
-
-          const slotKey = `${dateKey}-${slot}`;
-          const slotExams = Array.from(classroomMap.values()).sort((a, b) =>
-            a.classroomName.localeCompare(b.classroomName, 'zh-CN')
-          );
-
-          // 从考试记录中提取 day_name 和 date_label
-          const dayName = (exams as any)[0]?.day_name || '';
-          const dateLabel = (exams as any)[0]?.date_label;
-
-          slots.push({
-            key: slotKey,
-            dayName: `${dateLabel || dateKey} ${dayName}`.trim(),
-            slotCode: slot,
-            timeRange: slot,
-            dateLabel,
-            exams: slotExams,
-          });
-        }
+    return Object.keys(matrixData.matrix).sort().flatMap(dateKey => {
+      const day = matrixData.matrix[dateKey];
+      return Object.keys(day).sort().flatMap(slotCode => {
+        const exams = day[slotCode];
+        if (!exams.length) return [];
+        const first = exams[0];
+        // 同一考场若有多场记录，保留全部，方便检查草稿冲突。
+        const rooms = exams.flatMap(exam => exam.classrooms.map(room => ({
+          courseName: exam.course_name,
+          examLabel: exam.exam_label,
+          classroomName: room.classroom_name,
+          capacity: room.capacity,
+          totalStudents: room.total_students,
+          classNames: room.classes.map(c => c.class_name),
+          teacherNames: exam.teachers
+            .filter(t => t.role === 'fixed' && t.classroom_name === room.classroom_name)
+            .map(t => t.teacher_name),
+        })));
+        return [{
+          key: `${dateKey}-${slotCode}`,
+          dayName: `${first.date_label || dateKey} ${first.day_name}`.trim(),
+          slotCode,
+          timeRange: first.time_range,
+          examCount: exams.length,
+          exams: rooms.sort((a, b) => a.classroomName.localeCompare(b.classroomName, 'zh-CN')),
+        }];
       });
     });
-
-    return slots;
   }, [matrixData]);
 
   const toggleSlot = (key: string) => {
@@ -1149,7 +664,7 @@ function ScheduleDetailModal({ open, onClose, versionId }: { open: boolean; onCl
     });
   };
 
-  if (!open) return null;
+  if (!open || !result) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center">
@@ -1161,7 +676,7 @@ function ScheduleDetailModal({ open, onClose, versionId }: { open: boolean; onCl
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-[#F3F4F6] dark:border-[#30363D]">
           <h2 className="font-display text-lg font-medium text-[#1F2328] dark:text-[#E6EDF3]">
-            排考详细结果
+            {resultTitle(result)} 明细
           </h2>
           <button
             onClick={onClose}
@@ -1173,11 +688,14 @@ function ScheduleDetailModal({ open, onClose, versionId }: { open: boolean; onCl
 
         {/* Content */}
         <div className="flex-1 overflow-y-auto p-6">
+          <div className="mb-5"><EngineNotes review={readDraftReview(result)} /></div>
           {isLoading ? (
             <div className="flex items-center justify-center py-12 text-[#8C959F]">
               <Loader2 size={24} className="animate-spin mr-2" />
               加载中...
             </div>
+          ) : isError ? (
+            <div role="alert" className="p-4 text-red-600">草稿明细读取失败，请稍后重试。</div>
           ) : slotsData.length === 0 ? (
             <div className="text-center py-12 text-[#8C959F]">暂无排考数据</div>
           ) : (
@@ -1196,10 +714,10 @@ function ScheduleDetailModal({ open, onClose, versionId }: { open: boolean; onCl
                     >
                       <div className="flex items-center gap-3">
                         <span className="px-3 py-1 bg-[#D4A373]/10 text-[#D4A373] rounded-lg text-sm font-medium">
-                          {slot.dateLabel ? `${slot.dateLabel} ` : ''}{slot.dayName} {slot.slotCode}
+                          {slot.dayName} {slot.slotCode} {slot.timeRange}
                         </span>
                         <span className="text-sm text-[#8C959F] dark:text-[#8B949E]">
-                          {slot.exams.length} 场考试
+                          {slot.examCount} 场考试
                         </span>
                       </div>
                       <ChevronRight

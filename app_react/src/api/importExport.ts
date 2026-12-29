@@ -1,194 +1,138 @@
-/**
- * 导入导出 API
- */
-
-import apiClient, { API_BASE_URL } from './client';
+import axios from 'axios';
+import apiClient, { requestError } from './client';
 import type { ApiResponse } from './types';
+import type { GetJSON, PostJSON, Query, Schema } from './contract';
 
-// 导入类型
-export type ImportEntity =
-  | 'teachers'
-  | 'classrooms'
-  | 'students'
-  | 'courses'
-  | 'classes'
-  | 'majors'
-  | 'course-classes'
-  | 'time-slots';
+export type ImportEntity = 'teachers' | 'classrooms' | 'students' | 'courses' | 'classes'
+  | 'majors' | 'course-classes' | 'time-slots';
+export type ImportType = ImportEntity | 'all-in-one';
+export type ExportFormat = 'excel' | 'json' | 'sql' | 'teacher-stats';
 
-// 导入结果
-export interface ImportResult {
-  success: boolean;
-  success_count: number;
-  error_count: number;
-  errors: string[];
-  warnings: string[];
+export type ImportIssue = Schema['ImportIssue'];
+export type ImportSheet = Schema['SheetReport'];
+export type ImportReport = Schema['ImportReport'];
+type ImportResponse = PostJSON<'/api/import-export/import-excel-all'>
+  | PostJSON<'/api/import-export/import-excel/{entity}'>;
+type ExportParams = Query<'/api/import-export/export/json', 'get'>;
+
+export interface Upload {
+  entity: ImportType;
+  file: File;
 }
 
-// ============================================================
-// 模板下载
-// ============================================================
-
-/**
- * 下载单个实体模板
- */
-export function downloadTemplate(entity: ImportEntity): void {
-  window.open(
-    `${API_BASE_URL}/api/import-export/templates/${entity}`,
-    '_blank'
-  );
+export interface ImportReview extends Upload {
+  report: ImportReport;
 }
 
-/**
- * 下载全量模板
- */
-export function downloadAllInOneTemplate(): void {
-  window.open(
-    `${API_BASE_URL}/api/import-export/templates/all-in-one`,
-    '_blank'
-  );
+export function canConfirmImport(review: ImportReview | null, entity: ImportType, file: File | null) {
+  if (!review || review.entity !== entity || review.file !== file) return false;
+  const report = review.report;
+  return report.success === true && report.dry_run === true && report.committed === false &&
+    report.valid_count > 0 && report.error_count === 0 && report.issues.length === 0 && report.errors.length === 0 &&
+    report.sheets.every(sheet => sheet.success && sheet.error_count === 0);
 }
 
-// ============================================================
-// 数据导入
-// ============================================================
-
-/**
- * Excel 批量导入数据
- */
-export async function importExcelData(
-  entity: ImportEntity,
-  file: File
-): Promise<ImportResult> {
-  const formData = new FormData();
-  formData.append('file', file);
-  const { data } = await apiClient.post<ApiResponse<ImportResult>>(
-    `/import-export/import-excel/${entity}`,
-    formData,
-    {
-      headers: { 'Content-Type': 'multipart/form-data' },
-    }
-  );
-  return data.data;
+async function upload({ entity, file }: Upload, dryRun: boolean): Promise<ImportReport> {
+  const form = new FormData();
+  form.append('file', file);
+  const path = entity === 'all-in-one'
+    ? '/import-export/import-excel-all'
+    : `/import-export/import-excel/${entity}`;
+  const { data } = await apiClient.post<ImportResponse>(path, form, {
+    params: { dry_run: dryRun } satisfies Query<'/api/import-export/import-excel-all', 'post'>,
+    timeout: 180_000,
+  });
+  const report = data.data;
+  if (data.code !== 0 || report?.dry_run !== dryRun || !Array.isArray(report.issues) ||
+      !Array.isArray(report.sheets) || !Array.isArray(report.errors) || !Array.isArray(report.warnings)) {
+    throw new Error('返回的导入报告不完整，请核对基础数据后再处理。');
+  }
+  return report;
 }
 
-/**
- * 全量数据级联导入（单文件多 Sheet）
- */
-export async function importAllInOne(file: File): Promise<{
-  success: boolean;
-  overall_summary: string;
-  sheets: Array<{
-    sheet_name: string;
-    entity: string;
-    label: string;
-    success: boolean;
-    success_count: number;
-    error_count: number;
-    errors: string[];
-    warnings: string[];
-  }>;
-}> {
-  const formData = new FormData();
-  formData.append('file', file);
-  const { data } = await apiClient.post<ApiResponse<any>>(
-    '/import-export/import-excel-all',
-    formData,
-    {
-      headers: { 'Content-Type': 'multipart/form-data' },
-    }
-  );
-  return data.data;
+export function previewImport(input: Upload) {
+  return upload(input, true);
 }
 
-// ============================================================
-// 数据导出
-// ============================================================
+export function commitImport(review: ImportReview, entity: ImportType, file: File | null) {
+  if (!canConfirmImport(review, entity, file)) throw new Error('当前文件及类型尚未通过预检。');
+  return upload(review, false);
+}
 
-/**
- * 下载导出文件（通用方法）
- */
-export function downloadBlob(blob: Blob, filename: string): void {
-  const url = window.URL.createObjectURL(blob);
+export function importExportError(error: unknown, fallback: string) {
+  if (!axios.isAxiosError(error) && error instanceof Error) return error.message;
+  return requestError(error, fallback);
+}
+
+export function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
   link.download = filename;
   document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.URL.revokeObjectURL(url);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
 }
 
-/**
- * 导出 Excel
- */
-export async function exportExcel(): Promise<void> {
-  const response = await apiClient.get('/import-export/export/excel', {
-    responseType: 'blob',
-  });
-  const blob = new Blob([response.data], {
-    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  });
-  const filename = `排考结果_${new Date().toISOString().split('T')[0]}.xlsx`;
-  downloadBlob(blob, filename);
+async function fetchBlob(path: string, params?: ExportParams) {
+  try {
+    const response = await apiClient.get<Blob>(path, { responseType: 'blob', params, timeout: 120_000 });
+    return response.data;
+  } catch (error) {
+    // Axios 在下载失败时也将 FastAPI 的 JSON 错误封装成 Blob。
+    const payload = axios.isAxiosError(error) ? error.response?.data : null;
+    if (payload instanceof Blob && payload.size < 1_000_000) {
+      const info: unknown = await payload.text().then(text => JSON.parse(text)).catch(() => null);
+      if (info && typeof info === 'object' && 'detail' in info && typeof info.detail === 'string') {
+        throw new Error(info.detail);
+      }
+    }
+    throw error;
+  }
 }
 
-/**
- * 导出 JSON
- */
-export async function exportJson(): Promise<void> {
-  const response = await apiClient.get('/import-export/export/json');
-  const blob = new Blob([JSON.stringify(response.data.data, null, 2)], {
-    type: 'application/json',
-  });
-  const filename = `排考结果_${new Date().toISOString().split('T')[0]}.json`;
-  downloadBlob(blob, filename);
+export async function downloadTemplate(entity: ImportType) {
+  const blob = await fetchBlob(`/import-export/templates/${entity}`);
+  downloadBlob(blob, `${entity}_template.xlsx`);
 }
 
-/**
- * 导出 SQL
- */
-export async function exportSql(): Promise<void> {
-  const response = await apiClient.get('/import-export/export/sql', {
-    responseType: 'blob',
-  });
-  const blob = new Blob([response.data], {
-    type: 'text/plain;charset=utf-8',
-  });
-  const filename = `排考结果_${new Date().toISOString().split('T')[0]}.sql`;
-  downloadBlob(blob, filename);
+const formats = {
+  excel: { label: '排考结果', extension: 'xlsx' },
+  'teacher-stats': { label: '教师监考场次统计表', extension: 'xlsx' },
+  json: { label: '排考结果', extension: 'json' },
+  sql: { label: '排考结果', extension: 'sql' },
+};
+
+// 明确传入的版本不可在异常时退回现行表。
+export async function exportSchedule(format: ExportFormat, versionId: number | null, status?: string | null) {
+  if (versionId !== null && (!Number.isSafeInteger(versionId) || versionId < 1)) throw new Error('无效版本号。');
+  const params: ExportParams | undefined = versionId === null ? undefined : { version_id: versionId };
+  const path = `/import-export/export/${format}`;
+  let blob: Blob;
+  if (format === 'json') {
+    const { data } = await apiClient.get<GetJSON<'/api/import-export/export/json'>>(path, { params, timeout: 120_000 });
+    if (data.code !== 0 || !Array.isArray(data.data?.exams) || (versionId !== null && data.data.version_id !== versionId)) throw new Error('未收到完整的 JSON 导出内容。');
+    blob = new Blob([JSON.stringify(data.data, null, 2)], { type: 'application/json' });
+  } else {
+    blob = await fetchBlob(path, params);
+  }
+  const label = status === 'draft' ? '草稿' : status === 'archived' ? '归档' : '版本';
+  const scope = versionId === null ? '现行' : label + '_' + versionId;
+  const date = new Date().toISOString().slice(0, 10);
+  const { label: title, extension } = formats[format];
+  downloadBlob(blob, `${title}_${scope}_${date}.${extension}`);
 }
 
-/**
- * 导出教师监考场次统计表
- */
-export async function exportTeacherStats(): Promise<void> {
-  const response = await apiClient.get('/import-export/export/teacher-stats', {
-    responseType: 'blob',
-  });
-  const blob = new Blob([response.data], {
-    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  });
-  const filename = `教师监考场次统计表_${new Date().toISOString().split('T')[0]}.xlsx`;
-  downloadBlob(blob, filename);
+export async function clearAllData() {
+  const { data } = await apiClient.post<PostJSON<'/api/import-export/clear-data'>>('/import-export/clear-data', { confirm: true, preserve_audit_logs: true });
+  return data.data;
 }
 
-// ============================================================
-// 清除数据
-// ============================================================
-
-/**
- * 清除全部基础数据（保留时段）
- */
-export async function clearAllData(
-  confirm: boolean = true,
-  preserveAuditLogs: boolean = true
-): Promise<{ code: number; message: string; cleared_counts: Record<string, string> }> {
-  const { data } = await apiClient.post<ApiResponse<{
-    cleared_counts: Record<string, string>;
-  }>>('/import-export/clear-data', {
-    confirm,
-    preserve_audit_logs: preserveAuditLogs,
-  });
-  return data.data as any;
+export async function fillTimeSlotTemplates() {
+  const { data } = await apiClient.post<ApiResponse<unknown>>('/import-export/init-time-slots');
+  return data.message;
 }

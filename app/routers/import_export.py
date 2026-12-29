@@ -11,14 +11,17 @@
 
 import io
 from datetime import datetime
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
-from pydantic import BaseModel
-from fastapi.responses import FileResponse, Response, StreamingResponse
-from sqlalchemy import delete, select, text
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel, StrictBool
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
+from app.models.base import CN_TZ
 from app.models.class_ import Class
 from app.models.classroom import Classroom
 from app.models.course import Course
@@ -27,25 +30,38 @@ from app.models.major import Major
 from app.models.student import Student
 from app.models.teacher import Teacher
 from app.models.time_slot import TimeSlot
-from app.models.exam import Exam
-from app.models.exam_classroom import ExamClassroom
-from app.models.exam_classroom_class import ExamClassroomClass
-from app.models.exam_teacher import ExamTeacher
-from app.models.patrol_teacher import PatrolTeacher
-from app.models.schedule_version import ScheduleVersion
-from app.models.audit_log import AuditLog
-from app.services.export_service import export_excel, export_json, export_sql, export_teacher_stats_excel
+from app.schemas.exports import ExportResponse
+from app.schemas.responses import ClearResult, Result
+from app.services.data_guard import (
+    BASE_MODELS,
+    guard_delete,
+    guard_template_change,
+    lock_schedule_inputs,
+)
+from app.services.export_service import (
+    export_excel,
+    export_json,
+    export_sql,
+    export_teacher_stats_excel,
+)
+from app.services.import_reports import (
+    ImportReport,
+    ImportResponse,
+    ImportValidation,
+    SingleImportResponse,
+)
 from app.services.import_service import (
+    generate_excel_template,
     import_classrooms_csv,
     import_course_classes_csv,
     import_courses_csv,
+    import_excel,
     import_students_csv,
     import_teachers_csv,
     validate_all_data,
-    generate_excel_template,
-    import_excel,
 )
-from app.services.import_service_allinone import import_all_in_one, generate_all_in_one_template
+from app.services.import_service_allinone import generate_all_in_one_template, import_all_in_one
+from app.services.time_slot_templates import init_time_slots_sync
 
 router = APIRouter()
 
@@ -55,79 +71,78 @@ router = APIRouter()
 # ============================================================
 
 
-@router.post("/import/teachers", response_model=dict)
+def _single_response(report: ImportReport) -> dict:
+    """旧单表接口仍提供顶层结果，新客户端可统一读取 data。"""
+    data = report.model_dump()
+    return {
+        "code": 0,
+        "message": report.overall_summary,
+        "data": data,
+        **{
+            key: data[key]
+            for key in ("success", "success_count", "error_count", "errors", "warnings")
+        },
+    }
+
+
+async def _import_csv(file, db, handler, dry_run: bool) -> dict:
+    if not (file.filename or "").lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="请上传 CSV 文件")
+    try:
+        content = (await file.read()).decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=400, detail="CSV 文件应使用 UTF-8 编码") from exc
+    return _single_response(await handler(db, content, dry_run=dry_run))
+
+
+@router.post("/import/teachers", response_model=SingleImportResponse)
 async def import_teachers(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
+    dry_run: bool = Query(False),
 ) -> dict:
-    """CSV 导入教师"""
-    if not file.filename.endswith(".csv"):
-        raise HTTPException(status_code=400, detail="请上传 CSV 文件")
-
-    content = (await file.read()).decode("utf-8-sig")
-    report = await import_teachers_csv(db, content)
-    await db.commit()
-    return {"code": 0, **report.to_dict()}
+    """预检或导入教师 CSV 文件。"""
+    return await _import_csv(file, db, import_teachers_csv, dry_run)
 
 
-@router.post("/import/classrooms", response_model=dict)
+@router.post("/import/classrooms", response_model=SingleImportResponse)
 async def import_classrooms(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
+    dry_run: bool = Query(False),
 ) -> dict:
-    """CSV 导入教室"""
-    if not file.filename.endswith(".csv"):
-        raise HTTPException(status_code=400, detail="请上传 CSV 文件")
-
-    content = (await file.read()).decode("utf-8-sig")
-    report = await import_classrooms_csv(db, content)
-    await db.commit()
-    return {"code": 0, **report.to_dict()}
+    """预检或导入教室 CSV 文件。"""
+    return await _import_csv(file, db, import_classrooms_csv, dry_run)
 
 
-@router.post("/import/students", response_model=dict)
+@router.post("/import/students", response_model=SingleImportResponse)
 async def import_students(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
+    dry_run: bool = Query(False),
 ) -> dict:
-    """CSV 导入学生"""
-    if not file.filename.endswith(".csv"):
-        raise HTTPException(status_code=400, detail="请上传 CSV 文件")
-
-    content = (await file.read()).decode("utf-8-sig")
-    report = await import_students_csv(db, content)
-    await db.commit()
-    return {"code": 0, **report.to_dict()}
+    """预检或导入学生 CSV 文件。"""
+    return await _import_csv(file, db, import_students_csv, dry_run)
 
 
-@router.post("/import/courses", response_model=dict)
+@router.post("/import/courses", response_model=SingleImportResponse)
 async def import_courses(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
+    dry_run: bool = Query(False),
 ) -> dict:
-    """CSV 导入课程"""
-    if not file.filename.endswith(".csv"):
-        raise HTTPException(status_code=400, detail="请上传 CSV 文件")
-
-    content = (await file.read()).decode("utf-8-sig")
-    report = await import_courses_csv(db, content)
-    await db.commit()
-    return {"code": 0, **report.to_dict()}
+    """预检或导入课程 CSV 文件。"""
+    return await _import_csv(file, db, import_courses_csv, dry_run)
 
 
-@router.post("/import/course-classes", response_model=dict)
+@router.post("/import/course-classes", response_model=SingleImportResponse)
 async def import_course_classes(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
+    dry_run: bool = Query(False),
 ) -> dict:
-    """CSV 导入课程-班级关联"""
-    if not file.filename.endswith(".csv"):
-        raise HTTPException(status_code=400, detail="请上传 CSV 文件")
-
-    content = (await file.read()).decode("utf-8-sig")
-    report = await import_course_classes_csv(db, content)
-    await db.commit()
-    return {"code": 0, **report.to_dict()}
+    """预检或导入课程-班级关联 CSV 文件。"""
+    return await _import_csv(file, db, import_course_classes_csv, dry_run)
 
 
 # ============================================================
@@ -135,7 +150,7 @@ async def import_course_classes(
 # ============================================================
 
 
-@router.get("/import/validate", response_model=dict)
+@router.get("/import/validate", response_model=Result[ImportValidation])
 async def validate_data(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
@@ -149,101 +164,83 @@ async def validate_data(
 # ============================================================
 
 
-@router.get("/export/excel")
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def download_responses(media_type: str):
+    return {
+        200: {"content": {media_type: {"schema": {"type": "string", "format": "binary"}}}},
+        404: {"description": "版本不存在"},
+        409: {"description": "没有完整可还原的排考明细"},
+    }
+
+
+async def exportable_version(
+    version_id: int | None = Query(
+        None, ge=1, le=2147483647, description="不传读取现行考表，指定编号只读取该版本的明细"
+    ),
+    db: AsyncSession = Depends(get_db),
+) -> int | None:
+    """报表包含多次查询，持有共享锁直到完成审计，避免混用两次发布的明细。"""
+    await lock_schedule_inputs(db)
+    return version_id
+
+
+def attachment(content, version_id, *, stats=False, sql=False) -> Response:
+    extension = "sql" if sql else "xlsx"
+    name = "teacher_invigilation_stats" if stats else "exam_schedule"
+    label = "教师监考场次统计表" if stats else "排考结果"
+    suffix = f"_v{version_id}" if version_id else ""
+    if stats:
+        suffix += datetime.now(CN_TZ).strftime("_%Y-%m-%d")
+    filename = f"{name}{suffix}.{extension}"
+    utf8 = quote(f"{label}{suffix}.{extension}")
+    return Response(
+        content=content,
+        media_type="text/plain" if sql else XLSX,
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{filename}\"; filename*=UTF-8''{utf8}"
+        },
+    )
+
+
+@router.get("/export/excel", response_class=Response, responses=download_responses(XLSX))
 async def export_excel_file(
-    version_id: int | None = Query(None, description="指定版本ID，导出版本对应的排考数据"),
+    version_id: int | None = Depends(exportable_version),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    """Excel 导出排考结果 (多 Sheet)
-
-    - 不指定 version_id：导出所有已排考的考试
-    - 指定 version_id：仅导出版本对应的考试数据
-    """
-    excel_bytes = await export_excel(db, version_id=version_id)
-    # 使用 ASCII 文件名 + RFC 5987 中文文件名
-    filename_ascii = f"exam_schedule_v{version_id}.xlsx" if version_id else "exam_schedule.xlsx"
-    filename_cn = f"排考结果_v{version_id}.xlsx" if version_id else "排考结果.xlsx"
-    # RFC 5987: filename*=UTF-8''%XX%XX%XX...
-    import urllib.parse
-    encoded_name = urllib.parse.quote(filename_cn, safe='')
-    header_value = f"attachment; filename=\"{filename_ascii}\"; filename*=UTF-8''{encoded_name}"
-    return Response(
-        content=excel_bytes,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": header_value},
-    )
+    """导出排考明细、分班和监考 Excel。"""
+    return attachment(await export_excel(db, version_id=version_id), version_id)
 
 
-@router.get("/export/teacher-stats")
+@router.get("/export/teacher-stats", response_class=Response, responses=download_responses(XLSX))
 async def export_teacher_stats_file(
-    version_id: int | None = Query(None, description="指定版本ID，导出版本对应的排考数据"),
+    version_id: int | None = Depends(exportable_version),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    """导出教师监考场次统计表（矩阵格式）
-
-    - 不指定 version_id：导出所有已排考的考试对应的教师监考统计
-    - 指定 version_id：仅导出版本对应的教师监考统计
-    """
-    excel_bytes = await export_teacher_stats_excel(db, version_id=version_id)
-    today = datetime.now().strftime("%Y-%m-%d")
-    filename_ascii = f"teacher_invigilation_stats_v{version_id}_{today}.xlsx" if version_id else f"teacher_invigilation_stats_{today}.xlsx"
-    filename_cn = f"教师监考场次统计表_v{version_id}_{today}.xlsx" if version_id else f"教师监考场次统计表_{today}.xlsx"
-    import urllib.parse
-    encoded_name = urllib.parse.quote(filename_cn, safe='')
-    header_value = f"attachment; filename=\"{filename_ascii}\"; filename*=UTF-8''{encoded_name}"
-    return Response(
-        content=excel_bytes,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": header_value},
+    """按真实考试日期导出教师监考场次统计表。"""
+    return attachment(
+        await export_teacher_stats_excel(db, version_id=version_id), version_id, stats=True
     )
 
 
-# ============================================================
-# JSON 导出
-# ============================================================
-
-
-@router.get("/export/json", response_model=dict)
+@router.get("/export/json", response_model=ExportResponse)
 async def export_json_file(
-    version_id: int | None = Query(None, description="指定版本ID，导出版本对应的排考数据"),
+    version_id: int | None = Depends(exportable_version),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """JSON 导出排考结果
-
-    - 不指定 version_id：导出所有已排考的考试
-    - 指定 version_id：仅导出版本对应的考试数据
-    """
+    """导出同一份考表的考试、分班、教师岗位、巡考和工作量。"""
     result = await export_json(db, version_id=version_id)
     return {"code": 0, "message": "success", "data": result}
 
 
-# ============================================================
-# SQL 导出
-# ============================================================
-
-
-@router.get("/export/sql")
+@router.get("/export/sql", response_class=Response, responses=download_responses("text/plain"))
 async def export_sql_file(
-    version_id: int | None = Query(None, description="指定版本ID，导出版本对应的排考数据"),
+    version_id: int | None = Depends(exportable_version),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    """SQL 导出排考结果
-
-    - 不指定 version_id：导出所有已排考的考试
-    - 指定 version_id：仅导出版本对应的考试数据
-    """
-    sql_content = await export_sql(db, version_id=version_id)
-    # 使用 ASCII 文件名 + RFC 5987 中文文件名
-    filename_ascii = f"exam_schedule_v{version_id}.sql" if version_id else "exam_schedule.sql"
-    filename_cn = f"排考结果_v{version_id}.sql" if version_id else "排考结果.sql"
-    import urllib.parse
-    encoded_name = urllib.parse.quote(filename_cn, safe='')
-    header_value = f"attachment; filename=\"{filename_ascii}\"; filename*=UTF-8''{encoded_name}"
-    return Response(
-        content=sql_content.encode("utf-8"),
-        media_type="text/plain; charset=utf-8",
-        headers={"Content-Disposition": header_value},
-    )
+    """导出供隔离库核对的排考明细 SQL。恢复基础资料或版本历史须使用数据库备份。"""
+    return attachment(await export_sql(db, version_id=version_id), version_id, sql=True)
 
 
 # ============================================================
@@ -251,7 +248,9 @@ async def export_sql_file(
 # ============================================================
 
 
-@router.get("/templates/all-in-one")
+@router.get(
+    "/templates/all-in-one", response_class=StreamingResponse, responses=download_responses(XLSX)
+)
 async def download_all_in_one_template():
     """下载全量数据导入模板（多Sheet）"""
     excel_bytes = generate_all_in_one_template()
@@ -262,7 +261,9 @@ async def download_all_in_one_template():
     )
 
 
-@router.get("/templates/{entity}")
+@router.get(
+    "/templates/{entity}", response_class=StreamingResponse, responses=download_responses(XLSX)
+)
 async def download_template(entity: str):
     """下载指定实体的 Excel 导入模板"""
     try:
@@ -282,20 +283,20 @@ async def download_template(entity: str):
 # ============================================================
 
 
-@router.post("/import-excel/{entity}", response_model=dict)
+@router.post("/import-excel/{entity}", response_model=SingleImportResponse)
 async def import_excel_endpoint(
     entity: str,
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
+    dry_run: bool = Query(False),
 ) -> dict:
     """Excel 批量导入数据"""
-    if not file.filename.endswith(".xlsx"):
+    if not (file.filename or "").lower().endswith(".xlsx"):
         raise HTTPException(status_code=400, detail="请上传 .xlsx 格式的 Excel 文件")
 
     file_bytes = await file.read()
-    report = await import_excel(db, file_bytes, entity)
-    await db.commit()
-    return {"code": 0, **report.to_dict()}
+    report = await import_excel(db, file_bytes, entity, dry_run=dry_run)
+    return _single_response(report)
 
 
 # ============================================================
@@ -339,7 +340,7 @@ async def batch_delete(
 
     model, pk_field = ENTITY_MODEL_MAP[entity]
 
-    # 执行批量删除
+    await guard_delete(db, model, ids)
     result = await db.execute(delete(model).where(getattr(model, pk_field).in_(ids)))
     await db.commit()
     deleted_count = result.rowcount
@@ -352,7 +353,7 @@ async def batch_delete(
 
 
 # ============================================================
-# 时段重新初始化
+# 补齐标准时段模板
 # ============================================================
 
 
@@ -360,58 +361,30 @@ async def batch_delete(
 async def init_time_slots(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """安全重新初始化标准考试时段
-
-    步骤:
-      1. 检查是否有课程引用了现有时段 (防止外键冲突)
-      2. 清空时段表并重置序列
-      3. 插入20个标准时段
-    """
-    # 1. 检查是否有课程引用了时段
-    result = await db.execute(select(Course).where(Course.dept_assigned_time_slot_id.isnot(None)))
-    linked_courses = result.scalars().all()
-    if linked_courses:
-        course_names = [c.name for c in linked_courses]
-        raise HTTPException(
-            status_code=400,
-            detail=f"以下课程仍引用了现有时段，请先删除或修改这些课程: {', '.join(course_names[:5])}{' 等' if len(course_names) > 5 else ''}"
+    """仅补齐缺失的周模板，保留已有主键、自定义时间和课程引用。"""
+    await guard_template_change(db)
+    try:
+        inserted = await db.run_sync(init_time_slots_sync)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await db.flush()
+    rows = await db.execute(
+        select(
+            TimeSlot.id,
+            TimeSlot.day_of_week,
+            TimeSlot.slot_code,
+            TimeSlot.start_time,
+            TimeSlot.end_time,
         )
-
-    # 2. 清空时段表并重置序列
-    await db.execute(delete(TimeSlot))
-    await db.execute(text("ALTER SEQUENCE time_slots_id_seq RESTART WITH 1"))
-
-    # 3. 插入20个标准时段
-    slots = []
-    slot_configs = [
-        ("T1", "08:30", "10:10", True),
-        ("T2", "10:20", "12:00", True),
-        ("T3", "14:00", "15:40", True),
-        ("T4", "15:50", "17:30", False),
-    ]
-    for day in range(1, 6):  # 周一到周五
-        for code, start, end, continuous in slot_configs:
-            slots.append(TimeSlot(
-                day_of_week=day,
-                slot_code=code,
-                start_time=start,
-                end_time=end,
-                is_continuous=continuous,
-            ))
-
-    db.add_all(slots)
-    await db.commit()
-
+        .where(TimeSlot.exam_date.is_(None))
+        .order_by(TimeSlot.day_of_week, TimeSlot.slot_code)
+    )
     return {
         "code": 0,
-        "message": f"成功初始化 {len(slots)} 个标准考试时段",
+        "message": f"补齐 {inserted} 条标准时段模板，原有时段保持不变",
         "data": {
-            "inserted_count": len(slots),
-            "slots": [
-                {"id": i + 1, "day_of_week": s.day_of_week, "slot_code": s.slot_code,
-                 "start_time": s.start_time, "end_time": s.end_time}
-                for i, s in enumerate(slots)
-            ],
+            "inserted_count": inserted,
+            "slots": [dict(row) for row in rows.mappings()],
         },
     }
 
@@ -421,30 +394,19 @@ async def init_time_slots(
 # ============================================================
 
 
-@router.post("/import-excel-all", response_model=dict)
+@router.post("/import-excel-all", response_model=ImportResponse)
 async def import_excel_all_endpoint(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
+    dry_run: bool = Query(False),
 ) -> dict:
     """全量数据级联导入（单文件多Sheet）"""
-    if not file.filename.endswith(".xlsx"):
+    if not (file.filename or "").lower().endswith(".xlsx"):
         raise HTTPException(status_code=400, detail="请上传 .xlsx 格式的 Excel 文件")
 
     file_bytes = await file.read()
-    result = await import_all_in_one(db, file_bytes)
-    await db.commit()
+    result = await import_all_in_one(db, file_bytes, dry_run=dry_run)
     return {"code": 0, "message": result["overall_summary"], "data": result}
-
-
-@router.get("/templates/all-in-one")
-async def download_all_in_one_template():
-    """下载全量数据导入模板（多Sheet）"""
-    excel_bytes = generate_all_in_one_template()
-    return StreamingResponse(
-        io.BytesIO(excel_bytes),
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": "attachment; filename=all_in_one_template.xlsx"},
-    )
 
 
 # ============================================================
@@ -453,66 +415,35 @@ async def download_all_in_one_template():
 
 
 class ClearDataRequest(BaseModel):
-    confirm: bool = False
-    preserve_audit_logs: bool = True
+    confirm: StrictBool = False
+    preserve_audit_logs: StrictBool = True
 
 
-@router.post("/clear-data", response_model=dict)
+@router.post("/clear-data", response_model=Result[ClearResult])
 async def clear_all_data(
     req: ClearDataRequest,
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """一键清除全部基础数据（保留时段）
-
-    请求体: { "confirm": true, "preserve_audit_logs": true }
-
-    清除顺序（从依赖链末端开始，避免外键冲突）：
-    监考分配 → 巡考分配 → 考场班级分配 → 考场 → 考试 → 课程班级关联 → 学生 → 班级 → 课程 → 专业 → 教师 → 教室
-
-    保留：时段表、（可选）审计日志
-    """
+    """仅在没有排考记录或版本时清空基础资料，保留所有时段、配置和审计日志。"""
     if not req.confirm:
-        raise HTTPException(
-            status_code=400,
-            detail="此操作将清空所有基础数据，请在请求体中设置 confirm: true 以确认执行"
-        )
-
-    cleared_counts = {}
-
-    # 使用 TRUNCATE ... CASCADE 高效清除，按依赖顺序
-    tables_to_truncate = [
-        ("exam_teachers", ExamTeacher.__tablename__),
-        ("patrol_teachers", PatrolTeacher.__tablename__),
-        ("exam_classroom_classes", ExamClassroomClass.__tablename__),
-        ("exam_classrooms", ExamClassroom.__tablename__),
-        ("exams", Exam.__tablename__),
-        ("course_classes", CourseClass.__tablename__),
-        ("students", Student.__tablename__),
-        ("classes", Class.__tablename__),
-        ("courses", Course.__tablename__),
-        ("majors", Major.__tablename__),
-        ("teachers", Teacher.__tablename__),
-        ("classrooms", Classroom.__tablename__),
-    ]
-
+        raise HTTPException(status_code=400, detail="需明确确认清空基础数据。")
     if not req.preserve_audit_logs:
-        tables_to_truncate.insert(0, ("audit_logs", AuditLog.__tablename__))
-        tables_to_truncate.insert(0, ("schedule_versions", ScheduleVersion.__tablename__))
+        raise HTTPException(status_code=409, detail="清空基础资料时必须保留审计日志。")
 
-    for label, table_name in tables_to_truncate:
-        try:
-            result = await db.execute(text(f"TRUNCATE TABLE {table_name} CASCADE"))
-            cleared_counts[label] = "已清空"
-        except Exception as e:
-            cleared_counts[label] = f"失败: {e}"
-
-    await db.commit()
-
+    await guard_delete(db)
+    # 不级联清空整库，任何一步失败均由 get_db 回滚整个请求。
+    cleared = {}
+    try:
+        for model in BASE_MODELS:
+            result = await db.execute(delete(model))
+            cleared[model.__tablename__] = f"已清空 {result.rowcount} 条"
+    except IntegrityError as exc:
+        raise HTTPException(status_code=409, detail="仍有数据关联，清空操作已取消。") from exc
     return {
         "code": 0,
-        "message": "数据清除完成",
+        "message": "基础数据清除完成",
         "data": {
-            "cleared": cleared_counts,
-            "preserved": ["time_slots"] + (["audit_logs", "schedule_versions"] if req.preserve_audit_logs else []),
+            "cleared": cleared,
+            "preserved": ["time_slots", "audit_logs", "schedule_versions", "schedule_configs"],
         },
     }

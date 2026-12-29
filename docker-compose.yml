@@ -1,9 +1,12 @@
 # =============================================
 # 考试排考系统 - Docker Compose 编排文件
-# 服务链：PostgreSQL -> FastAPI API -> Nginx
+# API 和后台排考进程共享 PostgreSQL，Nginx 提供页面和反向代理。
 # =============================================
 
-version: "3.8"
+x-database: &database
+  POSTGRES_USER: ${POSTGRES_USER:-scheduler}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+  POSTGRES_DB: ${POSTGRES_DB:-exam_scheduler}
 
 services:
   # --------------------------------------------
@@ -13,24 +16,18 @@ services:
     image: postgres:15-alpine
     container_name: exam-scheduler-db
     restart: unless-stopped
-    env_file:
-      - .env
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-scheduler}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB:-exam_scheduler}
+      <<: *database
       # 中文排序支持
       LC_COLLATE: zh_CN.UTF-8
       LC_CTYPE: zh_CN.UTF-8
     volumes:
       # 数据持久化卷
       - postgres_data:/var/lib/postgresql/data
-      # 初始化SQL脚本（首次启动时执行）
-      - ./scripts/init_sql:/docker-entrypoint-initdb.d:ro
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U scheduler -d exam_scheduler"]
+      test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
       interval: 5s
       timeout: 5s
       retries: 5
@@ -54,20 +51,14 @@ services:
     env_file:
       - .env
     environment:
-      # 数据库连接（通过环境变量读取，参考 .env.example 配置）
-      # 注意：容器内使用 db 作为主机名，而非 localhost
-      SCHEDULER_DATABASE_URL: postgresql+asyncpg://scheduler:scheduler@db:5432/exam_scheduler
-      # 数据库连接（同步驱动，用于alembic迁移）
-      SCHEDULER_DATABASE_SYNC_URL: postgresql://scheduler:scheduler@db:5432/exam_scheduler
-      # 应用配置
+      <<: *database
+      SCHEDULER_DATABASE_HOST: db
+      SCHEDULER_DATABASE_PORT: "5432"
       SCHEDULER_DEBUG: "false"
-      SCHEDULER_SECRET_KEY: ${SCHEDULER_SECRET_KEY:-change-me-in-production}
-      # 排考引擎配置
-      SCHEDULER_MAX_SOLVE_TIME: "300"
       # 禁用 .pyc 字节码缓存，避免加载旧代码
       PYTHONDONTWRITEBYTECODE: "1"
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       # 开发模式：代码热重载（生产环境可注释掉）
       - ./app:/app/app
@@ -93,28 +84,52 @@ services:
     networks:
       - scheduler-network
 
+  worker:
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
+    init: true
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      <<: *database
+      SCHEDULER_DATABASE_HOST: db
+      SCHEDULER_DATABASE_PORT: "5432"
+      PYTHONDONTWRITEBYTECODE: "1"
+    command: ["python", "-m", "scripts.schedule_worker"]
+    # 镜像自带的 HTTP 端口属于 API，后台进程没有监听端口。
+    healthcheck:
+      disable: true
+    networks:
+      - scheduler-network
+
   # --------------------------------------------
   # Nginx 反向代理服务
   # --------------------------------------------
   nginx:
-    image: nginx:alpine
+    build:
+      context: ./app_react
     container_name: exam-scheduler-nginx
     restart: unless-stopped
     depends_on:
       - api
     ports:
-      - "80:80"
+      - "127.0.0.1:80:80"
       # HTTPS（可选，需配置SSL证书）
       # - "443:443"
     volumes:
       # Nginx配置文件
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
-      # 静态文件目录（可选：直接由Nginx提供服务）
+      # 保留原生前端作为独立入口，React 由镜像提供。
       - ./app/static:/usr/share/nginx/html/static:ro
       # SSL证书（可选）
       # - ./ssl:/etc/nginx/ssl:ro
     healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/api/health"]
+      test: ["CMD-SHELL", "wget -qO /dev/null http://127.0.0.1/ && wget -qO /dev/null http://127.0.0.1/api/health"]
       interval: 30s
       timeout: 10s
       retries: 3

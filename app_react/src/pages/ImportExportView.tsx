@@ -1,3 +1,4 @@
+import { useAccess } from '@/components/SessionGate';
 import { useState, useRef } from 'react';
 import {
   Upload,
@@ -7,26 +8,21 @@ import {
   FileCode,
   Trash2,
   ChevronDown,
-  FileCheck,
   AlertCircle,
-  CheckCircle2,
   Loader2,
   X,
   Users,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  downloadTemplate,
-  downloadAllInOneTemplate,
-  importExcelData,
-  importAllInOne,
-  exportExcel,
-  exportJson,
-  exportSql,
-  exportTeacherStats,
-  clearAllData,
-  type ImportEntity,
+  downloadTemplate, previewImport, commitImport, canConfirmImport, exportSchedule, clearAllData,
+  importExportError, type ImportEntity, type ImportReview, type ExportFormat,
 } from '@/api/importExport';
+import { getVersionIndex } from '@/api/results';
+import { versionKind } from '@/api/versionPolicy';
+import { validationLabel } from '@/api/validation';
+import ImportReviewPanel from '@/components/ImportReviewPanel';
 
 const importTypes: Array<{ key: ImportEntity | 'all-in-one'; label: string }> = [
   { key: 'all-in-one', label: '全量级联导入' },
@@ -41,155 +37,105 @@ const importTypes: Array<{ key: ImportEntity | 'all-in-one'; label: string }> = 
 ];
 
 export default function ImportExportView() {
-  const [importType, setImportType] = useState<ImportEntity>('teachers');
+  const { canWrite, canExport, isAdmin } = useAccess();
+  const [importType, setImportType] = useState<ImportEntity | 'all-in-one'>('teachers');
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
-  const [importing, setImporting] = useState(false);
-  const [importResult, setImportResult] = useState<{
-    success_count: number;
-    error_count: number;
-    errors: string[];
-    warnings: string[];
-  } | null>(null);
+  const [phase, setPhase] = useState<'preview' | 'commit' | null>(null);
+  const [review, setReview] = useState<ImportReview | null>(null);
+  const [confirmed, setConfirmed] = useState(false);
+  const [failure, setFailure] = useState('');
   const [showClearModal, setShowClearModal] = useState(false);
   const [clearing, setClearing] = useState(false);
-  const [exporting, setExporting] = useState<'excel' | 'json' | 'sql' | 'teacher-stats' | null>(null);
+  const [exporting, setExporting] = useState<ExportFormat | null>(null);
+  const [versionId, setVersionId] = useState<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const client = useQueryClient();
+  const versions = useQuery({ queryKey: ['versionIndex'], queryFn: getVersionIndex, enabled: canExport });
+  const selected = versions.data?.items.find(v => v.id === versionId);
+  const missingVersion = versionId !== null && (!selected || versions.isError);
+  const busy = phase !== null || clearing;
+  const ready = canConfirmImport(review, importType, uploadedFile);
+  const refresh = () => client.invalidateQueries({ predicate: q => q.queryKey[0] !== 'session' });
 
-  // 拖拽上传
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    const file = e.dataTransfer.files[0];
-    if (file && file.name.endsWith('.xlsx')) {
-      setUploadedFile(file);
-      setImportResult(null);
+  const chooseFile = (file: File | null) => {
+    if (busy) return;
+    setConfirmed(false);
+    setReview(null);
+    setFailure('');
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    if (file && !/\.xlsx$/i.test(file.name)) {
+      setFailure('请选择 .xlsx 格式的文件。');
+      setUploadedFile(null);
+      return;
     }
+    setUploadedFile(file);
   };
-
-  // 文件选择
-  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      setUploadedFile(file);
-      setImportResult(null);
-    }
+  const handleDrop = (event: React.DragEvent) => {
+    event.preventDefault();
+    if (event.dataTransfer.files.length) chooseFile(event.dataTransfer.files[0]);
   };
-
-  // 下载模板
-  const handleDownloadTemplate = (type: ImportEntity) => {
-    downloadTemplate(type);
+  const handleFileSelect = (event: React.ChangeEvent<HTMLInputElement>) => {
+    if (event.target.files?.length) chooseFile(event.target.files[0]);
   };
-
-  // 下载全量模板
-  const handleDownloadAllInOne = () => {
-    downloadAllInOneTemplate();
-  };
-
-  // 开始导入
-  const handleImport = async () => {
-    if (!uploadedFile) return;
-    setImporting(true);
+  const handleDownloadTemplate = async (type: typeof importType) => {
     try {
-      if (importType === 'all-in-one') {
-        const result = await importAllInOne(uploadedFile);
-        const totalSuccess = result.sheets.reduce((sum, s) => sum + s.success_count, 0);
-        const totalErrors = result.sheets.reduce((sum, s) => sum + s.error_count, 0);
-        const allErrors = result.sheets.flatMap((s) =>
-          s.errors.map((e) => `[${s.label}] ${e}`)
-        );
-        setImportResult({
-          success_count: totalSuccess,
-          error_count: totalErrors,
-          errors: allErrors,
-          warnings: result.sheets.flatMap((s) => s.warnings),
-        });
-        if (totalErrors === 0) {
-          toast.success(`全量导入成功：共 ${totalSuccess} 条数据`);
-        } else {
-          toast.warning(`导入完成：成功 ${totalSuccess} 条，失败 ${totalErrors} 条`);
-        }
-      } else {
-        const result = await importExcelData(importType, uploadedFile);
-        setImportResult(result);
-        if (result.error_count === 0) {
-          toast.success(`成功导入 ${result.success_count} 条数据`);
-        } else {
-          toast.warning(`导入完成：成功 ${result.success_count} 条，失败 ${result.error_count} 条`);
-        }
-      }
-    } catch (err: any) {
-      toast.error(err?.response?.data?.detail || '导入失败，请重试');
-      setImportResult({
-        success_count: 0,
-        error_count: 1,
-        errors: [err?.response?.data?.detail || '未知错误'],
-        warnings: [],
-      });
-    } finally {
-      setImporting(false);
+      await downloadTemplate(type);
+    } catch (error) {
+      toast.error(importExportError(error, '无法下载模板。'));
     }
   };
 
-  // 清除全部数据
+  const runImport = async (step: 'preview' | 'commit') => {
+    if (busy || !canWrite || !uploadedFile) return;
+    const input = { entity: importType, file: uploadedFile };
+    if (step === 'commit' && (!ready || !confirmed || !review)) return;
+    setPhase(step);
+    setFailure('');
+    setConfirmed(false);
+    setReview(null);
+    try {
+      const report = step === 'commit' && review
+        ? await commitImport(review, input.entity, input.file)
+        : await previewImport(input);
+      setReview({ ...input, report });
+      if (report.committed && report.success) {
+        toast.success(`已写入 ${report.success_count} 行。`);
+        setUploadedFile(null);
+        await refresh();
+      }
+    } catch (error) {
+      const hint = step === 'commit' ? '请先核对基础数据，避免重复提交。' : '请检查模板和文件内容。';
+      setFailure(importExportError(error, '请求未完成。') + ' ' + hint);
+      if (step === 'commit') await refresh();
+    } finally {
+      setPhase(null);
+    }
+  };
+
   const handleClearData = async () => {
+    if (!isAdmin || busy) return;
     setClearing(true);
     try {
-      const result = await clearAllData(true, true);
+      await clearAllData();
       setShowClearModal(false);
-      toast.success('数据已清除', { description: '基础数据已全部清空' });
-    } catch (err: any) {
-      toast.error(err?.response?.data?.detail || '清除失败');
+      setReview(null);
+      setConfirmed(false);
+      await refresh();
+      toast.success('基础资料已清空。');
+    } catch (error) {
+      toast.error(importExportError(error, '清除失败。'), { id: 'access-denied' });
     } finally {
       setClearing(false);
     }
   };
-
-  // 导出 Excel
-  const handleExportExcel = async () => {
-    setExporting('excel');
+  const handleExport = async (format: ExportFormat) => {
+    if (!canExport || exporting || missingVersion) return;
+    setExporting(format);
     try {
-      await exportExcel();
-      toast.success('Excel 导出成功');
-    } catch (err: any) {
-      toast.error(err?.response?.data?.detail || '导出失败');
-    } finally {
-      setExporting(null);
-    }
-  };
-
-  // 导出 JSON
-  const handleExportJson = async () => {
-    setExporting('json');
-    try {
-      await exportJson();
-      toast.success('JSON 导出成功');
-    } catch (err: any) {
-      toast.error(err?.response?.data?.detail || '导出失败');
-    } finally {
-      setExporting(null);
-    }
-  };
-
-  // 导出 SQL
-  const handleExportSql = async () => {
-    setExporting('sql');
-    try {
-      await exportSql();
-      toast.success('SQL 导出成功');
-    } catch (err: any) {
-      toast.error(err?.response?.data?.detail || '导出失败');
-    } finally {
-      setExporting(null);
-    }
-  };
-
-  // 导出教师监考场次统计表
-  const handleExportTeacherStats = async () => {
-    setExporting('teacher-stats');
-    try {
-      await exportTeacherStats();
-      toast.success('教师监考场次统计表导出成功');
-    } catch (err: any) {
-      toast.error(err?.response?.data?.detail || '导出失败');
+      await exportSchedule(format, versionId, selected?.status);
+      toast.success('文件已生成，请核对导出版本。');
+    } catch (error) {
+      toast.error(importExportError(error, '导出失败，请核对所选版本。'), { id: 'access-denied' });
     } finally {
       setExporting(null);
     }
@@ -198,7 +144,7 @@ export default function ImportExportView() {
   return (
     <div className="page-container px-4 md:px-6">
       {/* 清除确认弹窗 */}
-      {showClearModal && (
+      {isAdmin && showClearModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
           <div className="glass-card rounded-2xl p-6 w-[420px] space-y-4">
             <div className="flex items-center gap-3">
@@ -206,12 +152,12 @@ export default function ImportExportView() {
                 <AlertCircle size={20} className="text-[#C27A63]" />
               </div>
               <h3 className="text-base font-medium text-[#1F2328] dark:text-[#E6EDF3]">
-                确认清除全部数据
+                确认清除基础资料
               </h3>
             </div>
             <p className="text-sm text-[#8C959F] dark:text-[#8B949E]">
-              此操作将清空所有基础数据（教师、教室、课程、班级、学生、专业、课程-班级关联），
-              <strong className="text-[#C27A63]">不可逆</strong>，操作日志将保留。
+              仅在没有考表和版本时可清空基础资料。保留全部时段、配置和操作日志。
+              <strong className="text-[#C27A63]">清空后无法恢复。</strong>
             </p>
             <div className="flex gap-3 pt-2">
               <button
@@ -238,7 +184,7 @@ export default function ImportExportView() {
         <div className="glass-card rounded-3xl overflow-hidden">
           <div className="px-6 py-4 border-b border-[#F3F4F6] dark:border-[#30363D] flex items-center gap-2">
             <Upload size={18} className="text-[#D4A373]" />
-            <h2 className="font-display text-base font-medium text-[#1F2328] dark:text-[#E6EDF3]">Excel 批量导入</h2>
+            <h2 className="font-display text-base font-medium text-[#1F2328] dark:text-[#E6EDF3]">{canWrite ? 'Excel 批量导入' : '空白模板下载'}</h2>
           </div>
 
           <div className="p-6 space-y-6">
@@ -246,14 +192,18 @@ export default function ImportExportView() {
             <div>
               <div className="text-sm text-[#8C959F] dark:text-[#8B949E] mb-3 flex items-center gap-2">
                 <span className="w-5 h-5 rounded-full bg-[#D4A373]/10 text-[#D4A373] text-xs flex items-center justify-center font-medium">1</span>
-                选择要导入的数据类型并下载模板
+                选择数据类型并下载空白模板
               </div>
 
               {/* 下拉选择 */}
               <div className="relative mb-4">
                 <select
                   value={importType}
-                  onChange={(e) => setImportType(e.target.value as ImportEntity)}
+                  aria-label="导入类型" disabled={busy}
+                  onChange={e => {
+                    chooseFile(null);
+                    setImportType(e.target.value as typeof importType);
+                  }}
                   className="form-input-glass rounded-xl appearance-none w-full pr-10 text-sm"
                 >
                   {importTypes.map((t) => (
@@ -263,7 +213,8 @@ export default function ImportExportView() {
                 <ChevronDown size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-[#C8CDD3] dark:text-[#484F58] pointer-events-none" />
               </div>
 
-              {/* 模板按钮 */}
+              {importType === 'all-in-one' &&
+                <p className="mb-3 text-xs">全量文件需保留全部 7 张标准工作表。整份文件检查通过后才能提交。</p>}
               <div className="grid grid-cols-3 gap-2">
                 {importTypes.map((t) => (
                   <button
@@ -278,23 +229,18 @@ export default function ImportExportView() {
                     {t.label}模板
                   </button>
                 ))}
-                <button
-                  onClick={handleDownloadAllInOne}
-                  className="px-3 py-2 rounded-xl text-xs bg-white/60 dark:bg-[#21262D]/80 text-[#8C959F] dark:text-[#8B949E] hover:bg-[#F9FAFB] dark:hover:bg-[#21262D] transition-all"
-                >
-                  全量模板
-                </button>
-                <button
+                {isAdmin && <button
+                  disabled={busy}
                   onClick={() => setShowClearModal(true)}
                   className="px-3 py-2 rounded-xl text-xs bg-[#C27A63]/5 text-[#C27A63] hover:bg-[#C27A63]/10 transition-all"
                 >
-                  清除全部数据
-                </button>
+                  清空基础资料
+                </button>}
               </div>
             </div>
 
             {/* Step 2: Upload */}
-            <div>
+            {canWrite ? <div>
               <div className="text-sm text-[#8C959F] dark:text-[#8B949E] mb-3 flex items-center gap-2">
                 <span className="w-5 h-5 rounded-full bg-[#D4A373]/10 text-[#D4A373] text-xs flex items-center justify-center font-medium">2</span>
                 填写数据后上传 Excel 文件
@@ -303,7 +249,7 @@ export default function ImportExportView() {
               <div
                 onDrop={handleDrop}
                 onDragOver={(e) => e.preventDefault()}
-                onClick={() => fileInputRef.current?.click()}
+              onClick={() => { if (!busy) fileInputRef.current?.click(); }}
                 className="border-2 border-dashed border-[#E5E7EB] dark:border-[#30363D] hover:border-[#D4A373] rounded-2xl p-8 text-center cursor-pointer transition-all hover:bg-[#D4A373]/5"
               >
                 <Upload size={32} className="mx-auto mb-3 text-[#C8CDD3] dark:text-[#484F58]" />
@@ -312,12 +258,14 @@ export default function ImportExportView() {
                 <input
                   ref={fileInputRef}
                   type="file"
+                aria-label="Excel 导入文件"
                   accept=".xlsx"
+                disabled={busy}
+                onClick={event => event.stopPropagation()}
                   onChange={handleFileSelect}
                   className="hidden"
                 />
               </div>
-            </div>
 
             {/* File Preview */}
             {uploadedFile && (
@@ -331,78 +279,76 @@ export default function ImportExportView() {
                     </div>
                   </div>
                   <button
-                    onClick={() => { setUploadedFile(null); setImportResult(null); }}
+                    aria-label="移除上传文件" disabled={busy} onClick={() => chooseFile(null)}
                     className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-[#C27A63]/10 text-[#C8CDD3] dark:text-[#484F58] hover:text-[#C27A63] transition-colors"
                   >
                     <X size={14} />
                   </button>
                 </div>
                 <button
-                  onClick={handleImport}
-                  disabled={importing}
-                  className="w-full btn-amber flex items-center justify-center gap-2 text-sm"
-                >
-                  {importing ? (
-                    <>
-                      <Loader2 size={14} className="animate-spin" />
-                      导入中...
-                    </>
-                  ) : (
-                    <>
-                      <Upload size={14} />
-                      开始导入
-                    </>
-                  )}
+                  onClick={() => runImport('preview')}
+                  disabled={busy}
+                  className="w-full btn-amber flex items-center justify-center gap-2 text-sm disabled:opacity-50">
+                  {phase === 'preview' && <Loader2 size={15} className="animate-spin" />}
+                  {phase === 'preview' ? '预检中…' : '预检文件（不写入）'}
                 </button>
               </div>
             )}
+            </div> : <p className="text-sm">当前账号只能查看资料，无法上传或导入数据。</p>}
 
-            {/* Import Result */}
-            {importResult && (
-              <div className="space-y-2">
-                {importResult.error_count === 0 ? (
-                  <div className="flex items-center gap-2 p-3 bg-[#6B9B8A]/10 text-[#6B9B8A] rounded-xl text-sm">
-                    <CheckCircle2 size={16} />
-                    成功导入 {importResult.success_count} 条数据
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {importResult.success_count > 0 && (
-                      <div className="flex items-center gap-2 p-3 bg-[#6B9B8A]/10 text-[#6B9B8A] rounded-xl text-sm">
-                        <CheckCircle2 size={16} />
-                        成功导入 {importResult.success_count} 条
-                      </div>
-                    )}
-                    <div className="flex items-center gap-2 p-3 bg-[#C27A63]/10 text-[#C27A63] rounded-xl text-sm">
-                      <AlertCircle size={16} />
-                      导入失败 {importResult.error_count} 条
-                    </div>
-                    {importResult.errors.length > 0 && (
-                      <div className="bg-[#F9FAFB] dark:bg-[#21262D] rounded-xl p-3 text-xs text-[#8C959F] dark:text-[#8B949E] max-h-32 overflow-y-auto">
-                        {importResult.errors.map((err, i) => (
-                          <div key={i} className="mb-1">• {err}</div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
+            {failure && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{failure}</p>}
+            {review && <ImportReviewPanel report={review.report} />}
+            {canWrite && (ready || phase === 'commit') && (
+              <div className="space-y-3 text-sm bg-amber-500/10 p-4 rounded-xl">
+                <h3 className="font-medium">3　核对并确认写入</h3>
+                <p>将提交{importTypes.find(t => t.key === importType)?.label}文件「{uploadedFile?.name}」。服务器会再次校验。</p>
+                <label className="flex items-center gap-2">
+                  <input type="checkbox" checked={confirmed} disabled={busy} onChange={e => setConfirmed(e.target.checked)} />
+                  我已核对工作表、行数及警告，确认写入基础数据
+                </label>
+                <button type="button" className="btn-amber w-full disabled:opacity-50" disabled={!confirmed || busy}
+                  onClick={() => runImport('commit')}>
+                  {phase === 'commit' ? '正在校验并提交…' : '确认导入'}
+                </button>
               </div>
             )}
           </div>
         </div>
 
         {/* Right: Export */}
-        <div className="glass-card rounded-3xl overflow-hidden">
+        {canExport ? <div className="glass-card rounded-3xl overflow-hidden">
           <div className="px-6 py-4 border-b border-[#F3F4F6] dark:border-[#30363D] flex items-center gap-2">
             <Download size={18} className="text-[#6B9B8A]" />
             <h2 className="font-display text-base font-medium text-[#1F2328] dark:text-[#E6EDF3]">数据导出</h2>
           </div>
 
           <div className="p-6 space-y-4">
+            <label className="block text-sm">导出范围
+              <select aria-label="导出范围" className="form-input-glass rounded-xl w-full mt-2"
+                value={versionId ?? ''} disabled={exporting !== null}
+                onChange={event => setVersionId(Number(event.target.value) || null)}>
+                <option value="">现行考表</option>
+                {missingVersion && <option value={versionId ?? ''} disabled>所选版本不可用，请重新选择</option>}
+                {versions.data?.items.filter(v => !missingVersion || v.id !== versionId).map(v => (
+                  <option key={v.id} value={v.id}>
+                    #{v.id} · {v.version_no} · {v.active ? '已发布' : v.status === 'draft' ? '草稿' : '历史版本'}
+                    {' · '}{versionKind(v.kind)} · {validationLabel(v.validation_status)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {versions.isError && <button className="text-sm underline" onClick={() => versions.refetch()}>无法读取版本，点此重试</button>}
+            <p className="text-sm text-amber-700 dark:text-amber-300">
+              {selected?.period_id && `批次 #${selected.period_id}。`}
+              {selected?.status === 'draft' ? '草稿可能仅含部分课程，请勿作为正式考表分发。'
+                : selected && !selected.active ? '所选为历史版本，当前安排可能已变化。'
+                : '请核对批次并妥善保管文件。'}
+              {selected && '快照不完整时无法导出。'}
+            </p>
             {/* Excel Export */}
             <button
-              onClick={handleExportExcel}
-              disabled={exporting !== null}
+              onClick={() => handleExport('excel')}
+              disabled={exporting !== null || missingVersion}
               className="w-full glass-card rounded-2xl p-5 flex items-center gap-4 text-left hover:-translate-y-0.5 transition-all group cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <div className="w-12 h-12 rounded-xl bg-[#6B9B8A]/10 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
@@ -425,8 +371,8 @@ export default function ImportExportView() {
 
             {/* JSON Export */}
             <button
-              onClick={handleExportJson}
-              disabled={exporting !== null}
+              onClick={() => handleExport('json')}
+              disabled={exporting !== null || missingVersion}
               className="w-full glass-card rounded-2xl p-5 flex items-center gap-4 text-left hover:-translate-y-0.5 transition-all group cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <div className="w-12 h-12 rounded-xl bg-[#6395C3]/10 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
@@ -449,8 +395,8 @@ export default function ImportExportView() {
 
             {/* SQL Export */}
             <button
-              onClick={handleExportSql}
-              disabled={exporting !== null}
+              onClick={() => handleExport('sql')}
+              disabled={exporting !== null || missingVersion}
               className="w-full glass-card rounded-2xl p-5 flex items-center gap-4 text-left hover:-translate-y-0.5 transition-all group cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <div className="w-12 h-12 rounded-xl bg-[#9C81AF]/10 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
@@ -465,7 +411,7 @@ export default function ImportExportView() {
                   SQL 导出
                 </div>
                 <div className="text-xs text-[#8C959F] dark:text-[#8B949E]">
-                  导出排考数据为SQL INSERT语句
+                  导出所选考表的 SQL 文件
                 </div>
               </div>
               <Download size={18} className="text-[#C8CDD3] dark:text-[#484F58] group-hover:text-[#9C81AF] transition-colors" />
@@ -473,8 +419,8 @@ export default function ImportExportView() {
 
             {/* Teacher Stats Export */}
             <button
-              onClick={handleExportTeacherStats}
-              disabled={exporting !== null}
+              onClick={() => handleExport('teacher-stats')}
+              disabled={exporting !== null || missingVersion}
               className="w-full glass-card rounded-2xl p-5 flex items-center gap-4 text-left hover:-translate-y-0.5 transition-all group cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <div className="w-12 h-12 rounded-xl bg-[#C27A63]/10 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
@@ -495,23 +441,10 @@ export default function ImportExportView() {
               <Download size={18} className="text-[#C8CDD3] dark:text-[#484F58] group-hover:text-[#C27A63] transition-colors" />
             </button>
 
-            {/* Worksheet badges */}
-            <div className="pt-4 border-t border-[#F3F4F6] dark:border-[#30363D]">
-              <p className="text-xs text-[#8C959F] dark:text-[#8B949E] mb-3">Excel 工作表说明</p>
-              <div className="flex flex-wrap gap-2">
-                {['排考总览', '教师安排', '教室安排', '班级安排', '课程详情', '约束报告'].map((name) => (
-                  <span
-                    key={name}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs bg-[#F9FAFB] dark:bg-[#21262D] text-[#8C959F] dark:text-[#8B949E]"
-                  >
-                    <FileCheck size={10} className="text-[#6B9B8A]" />
-                    {name}
-                  </span>
-                ))}
-              </div>
-            </div>
           </div>
-        </div>
+        </div> : <div className="glass-card rounded-3xl p-6 text-sm">
+          数据导出仅向导出员和管理员开放。空白模板可供所有账号下载。
+        </div>}
       </div>
     </div>
   );

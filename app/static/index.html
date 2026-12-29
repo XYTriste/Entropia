@@ -10,7 +10,7 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <!-- Tailwind Config -->
     <script>
-        tailwind.config = {
+        if (window.tailwind) tailwind.config = {
             theme: {
                 extend: {
                     colors: {
@@ -59,6 +59,9 @@
         .modal-content { background: white; border-radius: 12px; max-height: 85vh; overflow-y: auto; min-width: 480px; max-width: 900px; box-shadow: 0 20px 60px rgba(0,0,0,0.2); animation: modalSlide 0.3s ease; }
         @keyframes modalSlide { from { transform: scale(0.95); opacity: 0; } to { transform: scale(1); opacity: 1; } }
         /* Tab Navigation */
+        /* 校内网络无法加载 CDN 时，导航也要保持在内容上方。 */
+        .top-navbar > div, #mainNav { display: flex; align-items: center; }
+        .top-navbar > div { justify-content: space-between; padding-inline: 24px; }
         .nav-tab { cursor: pointer; padding: 10px 16px; font-size: 14px; font-weight: 500; color: #6B7280; border-radius: 6px; transition: all 0.2s; white-space: nowrap; }
         .nav-tab:hover { color: #3B82F6; background: #EFF6FF; }
         .nav-tab.active { color: #3B82F6; background: #DBEAFE; }
@@ -110,8 +113,9 @@
         /* Checkbox */
         .form-checkbox { width: 16px; height: 16px; accent-color: #3B82F6; cursor: pointer; }
         /* Progress Bar */
-        .progress-bar { width: 100%; height: 8px; background: #E5E7EB; border-radius: 4px; overflow: hidden; }
-        .progress-bar-fill { height: 100%; background: linear-gradient(90deg, #3B82F6, #60A5FA); border-radius: 4px; transition: width 0.5s ease; }
+        #schedulerProgressPanel [hidden] { display: none; }
+        #schedulerProgress { accent-color: #3B82F6; height: 10px; width: 100%; }
+        #schedulerSettings { min-width: 0; border: 0; }
         /* Matrix Grid */
         .matrix-grid { display: grid; gap: 1px; background: #E5E7EB; border: 1px solid #E5E7EB; border-radius: 8px; overflow: hidden; }
         .matrix-cell { background: white; padding: 10px; font-size: 12px; min-height: 80px; position: relative; }
@@ -178,6 +182,16 @@
         #chatPanelBody.expanded { display: flex; }
         #chatMessages { flex: 1; overflow-y: auto; background: #F9FAFB; }
     </style>
+    <style>
+        body:not([data-role]) :is(#mainContent, .top-navbar),
+        body:not([data-role="admin"]) :is([data-page="auditLogs"], #embeddedChatPanel, #btnBatchDelete, [onclick*=".deleteItem("], [onclick*=".clearAllData("], [onclick*=".initTimeSlots("]),
+        body:not([data-role="admin"]):not([data-role="operator"]) :is([data-page="scheduler"], [onclick*="scheduler"], [onclick*=".openAddModal("], [onclick*=".editItem("], [onclick*=".goToImportPage("], #importPanel),
+        body:not([data-role="admin"]):not([data-role="exporter"]) :is([onclick*=".export"], #exportPanel),
+        body[data-role="viewer"] [data-page="importExport"] { display: none !important; }
+        [data-page="adjustments"], [data-page="transfer"], [onclick*="nav.to('adjustments')"] { display: none !important; }
+        #accessNotice { color: #754d12; background: #fffbeb; border-bottom: 1px solid #fde68a;
+            padding: 10px 24px; font-size: 14px; line-height: 1.6; }
+    </style>
 </head>
 <body>
     <!-- Toast Container -->
@@ -226,11 +240,12 @@
             <!-- Right Side Actions -->
             <div class="flex items-center gap-2">
                 <span class="badge badge-info" id="currentVersionBadge">
-                    <i class="fas fa-code-branch mr-1"></i>版本 <span id="currentVersion">--</span>
+                    <i class="fas fa-code-branch mr-1"></i>最近生成 <span id="currentVersion">--</span>
                 </span>
             </div>
         </div>
     </nav>
+    <div id="accessNotice" role="status">正在验证账号，请使用管理员签发的访问码登录。</div>
 
     <!-- Main Content Area -->
     <main class="p-6" id="mainContent">
@@ -240,7 +255,7 @@
             <div class="flex items-center justify-between mb-3">
                 <h1 class="text-xl font-bold text-gray-800">仪表盘</h1>
                 <div class="flex items-center gap-2">
-                    <button class="btn btn-primary" onclick="App.pages.scheduler()">
+                    <button class="btn btn-primary" onclick="App.nav.to('scheduler')">
                         <i class="fas fa-magic"></i> 一键排考
                     </button>
                     <button class="btn btn-success" onclick="App.handlers.exportExcel()">
@@ -393,7 +408,7 @@
                         </div>
                         <div>
                             <div class="text-2xl font-bold text-gray-800" id="statVersion">--</div>
-                            <div class="text-xs text-gray-500">当前排考版本</div>
+                            <div class="text-xs text-gray-500">最近生成的排考版本</div>
                         </div>
                     </div>
                 </div>
@@ -466,6 +481,10 @@
                 <div class="sub-tab" data-type="majors"><i class="fas fa-graduation-cap mr-1"></i>专业</div>
                 <div class="sub-tab" data-type="timeSlots"><i class="fas fa-clock mr-1"></i>时段</div>
             </div>
+            <div id="slotPeriodControl" class="mb-3" hidden>
+                <label class="form-label" for="slotPeriodSelect">考试批次</label>
+                <select class="form-select" id="slotPeriodSelect" onchange="App.handlers.goToBaseDataPage(1)"></select>
+            </div>
             <!-- Toolbar -->
             <div class="flex items-center justify-between mb-3">
                 <div class="flex items-center gap-2">
@@ -487,7 +506,7 @@
                         <option value="20" selected>20</option>
                         <option value="50">50</option>
                     </select>
-                    <button class="btn btn-success btn-sm" onclick="App.handlers.openAddModal()">
+                    <button class="btn btn-success btn-sm" id="btnAddBaseRecord" onclick="App.handlers.openAddModal()">
                         <i class="fas fa-plus"></i> 新增
                     </button>
                 </div>
@@ -513,6 +532,25 @@
             <div class="flex items-center justify-between mb-5">
                 <h1 class="text-xl font-bold text-gray-800">自动排考</h1>
             </div>
+            <div class="card mb-4" id="schedulerProgressPanel" style="display: none;">
+                <div class="card-body">
+                    <div class="flex items-center justify-between gap-2 flex-wrap">
+                        <h2 id="schedulerTaskTitle" class="font-semibold text-gray-800">最近排考任务</h2>
+                        <div id="schedulerTaskDetails" class="text-xs text-gray-500 break-all"></div>
+                    </div>
+                    <div class="flex items-center justify-between mt-3" aria-live="polite">
+                        <span class="text-sm font-medium text-gray-700" id="progressLabel"></span>
+                        <span class="text-xs font-bold text-primary" id="progressPercent"></span>
+                    </div>
+                    <progress class="w-full" id="schedulerProgress" aria-label="排考进度" max="100" value="0"></progress>
+                    <p id="schedulerTaskWarning" role="alert" class="text-sm text-warning break-words"></p>
+                    <div class="flex justify-end gap-2">
+                        <button class="btn btn-secondary btn-sm" id="btnQueryScheduler" hidden onclick="App.scheduler.read()">重新查询</button>
+                        <button class="btn btn-secondary btn-sm" id="btnRetryScheduler" hidden onclick="App.scheduler.retry()">重试原请求</button>
+                        <button class="btn btn-danger btn-sm" id="btnStopScheduler" hidden onclick="App.handlers.stopScheduler()">取消排考</button>
+                    </div>
+                </div>
+            </div>
             <div class="grid grid-cols-3 gap-5">
                 <!-- Left: Configuration -->
                 <div class="col-span-1">
@@ -520,13 +558,29 @@
                         <div class="card-header">
                             <h3 class="font-semibold text-gray-800"><i class="fas fa-cog text-primary mr-2"></i>排考配置</h3>
                         </div>
-                        <div class="card-body">
+                        <fieldset class="card-body" id="schedulerSettings">
+                            <div class="form-group">
+                                <label class="form-label" for="schedulerPeriodSelect">考试批次</label>
+                                <select class="form-select" id="schedulerPeriodSelect" onchange="App.handlers.choosePeriod()"></select>
+                                <div id="schedulerPeriodSetup" class="mt-2 space-y-2" hidden>
+                                    <label class="form-label" for="periodStart">起始周一</label>
+                                    <input id="periodStart" class="form-input" type="date">
+                                    <label class="form-label" for="periodWeeks">考试周数</label>
+                                    <select id="periodWeeks" class="form-select">
+                                        <option value="1">1 周</option><option value="2">2 周</option>
+                                        <option value="3">3 周</option><option value="4">4 周</option>
+                                    </select>
+                                    <button type="button" id="btnGeneratePeriod" class="btn btn-secondary btn-sm" onclick="App.handlers.generatePeriod()">生成批次</button>
+                                    <p class="text-xs text-gray-500">新批次不能与已有日期重叠，不会覆盖原有考表。</p>
+                                </div>
+                                <p id="periodSummary" class="text-xs text-gray-500 mt-2" aria-live="polite"></p>
+                            </div>
                             <div class="form-group">
                                 <label class="form-label">排考策略</label>
                                 <select class="form-select" id="schedulerStrategy">
-                                    <option value="all">全部课程</option>
-                                    <option value="public">仅公共课</option>
-                                    <option value="major">仅专业课</option>
+                                    <option value="full">全部已选课程</option>
+                                    <option value="public_only">已选课程中的公共课</option>
+                                    <option value="major_only">已选课程中的专业课</option>
                                 </select>
                             </div>
                             <div class="form-group">
@@ -542,10 +596,7 @@
                                     </label>
                                 </div>
                             </div>
-                            <div class="form-group">
-                                <label class="form-label">最大求解时间（秒）</label>
-                                <input type="number" class="form-input" id="schedulerTimeout" value="300" min="30" max="3600">
-                            </div>
+                            <p class="text-xs text-gray-500 mb-3">自动排考只生成草稿。局部排考默认只供预览。同批次已有生效版本时，可保留其他课程和已锁定的考试，形成完整派生版本。</p>
                             <div class="form-group">
                                 <label class="form-label">流动监考分组规则</label>
                                 <div class="text-xs text-gray-500 bg-gray-50 rounded p-2 space-y-1">
@@ -591,30 +642,7 @@
                             <button class="btn btn-primary w-full justify-center" id="btnStartScheduler" onclick="App.handlers.startScheduler()">
                                 <i class="fas fa-play"></i> 开始自动排考
                             </button>
-                        </div>
-                    </div>
-                    <!-- Progress Panel -->
-                    <div class="card" id="schedulerProgressPanel" style="display: none;">
-                        <div class="card-header">
-                            <h3 class="font-semibold text-gray-800"><i class="fas fa-spinner text-primary mr-2"></i>排考进度</h3>
-                        </div>
-                        <div class="card-body">
-                            <div class="mb-3">
-                                <div class="flex items-center justify-between mb-1">
-                                    <span class="text-xs font-medium text-gray-600" id="progressLabel">准备中...</span>
-                                    <span class="text-xs font-bold text-primary" id="progressPercent">0%</span>
-                                </div>
-                                <div class="progress-bar">
-                                    <div class="progress-bar-fill" id="progressBarFill" style="width: 0%;"></div>
-                                </div>
-                            </div>
-                            <div class="bg-gray-50 rounded-lg p-3" style="max-height: 200px; overflow-y: auto; font-size: 11px; font-family: monospace;" id="schedulerLogs"></div>
-                            <div class="flex justify-end mt-3">
-                                <button class="btn btn-danger btn-sm" id="btnStopScheduler" onclick="App.handlers.stopScheduler()">
-                                    <i class="fas fa-stop"></i> 停止排考
-                                </button>
-                            </div>
-                        </div>
+                        </fieldset>
                     </div>
                 </div>
                 <!-- Right: Course Selection -->
@@ -651,9 +679,9 @@
                     <!-- Result Panel -->
                     <div class="card mt-4" id="schedulerResultPanel" style="display: none;">
                         <div class="card-header">
-                            <h3 class="font-semibold text-gray-800"><i class="fas fa-check-circle text-success mr-2"></i>排考结果</h3>
+                            <h3 class="font-semibold text-gray-800"><i class="fas fa-clipboard-list mr-2"></i>任务对应版本</h3>
                         </div>
-                        <div class="card-body" id="schedulerResultBody"></div>
+                        <div class="card-body" id="schedulerResultBody" aria-live="polite"></div>
                     </div>
                 </div>
             </div>
@@ -661,17 +689,25 @@
 
         <!-- ==================== 4. 排考结果 ==================== -->
         <section id="page-results" class="page-section">
-            <div class="flex items-center justify-between mb-5">
-                <h1 class="text-xl font-bold text-gray-800">排考结果</h1>
-                <div class="flex items-center gap-2">
-                    <select class="form-select" id="resultVersionSelect" style="width: 160px;" onchange="App.handlers.switchVersion()">
-                        <option value="">最新版本</option>
+            <h1 class="text-xl font-bold text-gray-800 mb-4">排考结果</h1>
+            <div class="card mb-5">
+                <div class="card-body">
+                    <label class="form-label" for="resultVersionSelect">版本详情、校验及正式考表切换</label>
+                    <select class="form-select" id="resultVersionSelect" onchange="App.handlers.switchVersion()">
+                        <option value="">请选择排考版本</option>
                     </select>
+                    <div id="resultValidationReport" class="mt-3 text-sm break-words" aria-live="polite"></div>
+                </div>
+            </div>
+            <div class="flex items-center justify-between mb-5">
+                <h2 class="text-lg font-bold text-gray-800" id="officialVersion">现行考表</h2>
+                <div class="flex items-center gap-2">
                     <button class="btn btn-success btn-sm" onclick="App.handlers.exportExcel()">
-                        <i class="fas fa-file-excel"></i> 导出Excel
+                        <i class="fas fa-file-excel"></i> 导出现行考表
                     </button>
                 </div>
             </div>
+            <p class="text-sm text-gray-600 mb-4">下方视图和导出均使用现行考表，不随上方校验报告切换。</p>
             <!-- View Mode Tabs -->
             <div class="flex border-b border-gray-200 mb-4" id="resultsSubTabs">
                 <div class="sub-tab active" data-view="overview"><i class="fas fa-th mr-1"></i>总览视图</div>
@@ -932,14 +968,14 @@
             </div>
             <div class="grid grid-cols-2 gap-5">
                 <!-- Import Section -->
-                <div class="card">
+                <div id="importPanel" class="card">
                     <div class="card-header">
                         <h3 class="font-semibold text-gray-800"><i class="fas fa-file-import text-primary mr-2"></i>Excel 批量导入</h3>
                     </div>
                     <div class="card-body">
                         <div class="mb-4">
                             <label class="form-label">1. 选择要导入的数据类型并下载模板：</label>
-                            <select class="form-select mb-3" id="importTypeSelect">
+                            <select class="form-select mb-3" id="importTypeSelect" onchange="App.handlers.resetReview()">
                                 <option value="teachers">教师数据</option>
                                 <option value="classrooms">教室数据</option>
                                 <option value="courses">课程数据</option>
@@ -976,13 +1012,13 @@
                                     <i class="fas fa-download"></i> 时段模板
                                 </button>
                                 <button class="btn btn-warning btn-xs" onclick="App.handlers.initTimeSlots()">
-                                    <i class="fas fa-sync-alt"></i> 重置标准时段
+                                    <i class="fas fa-sync-alt"></i> 补齐标准时段
                                 </button>
                                 <button class="btn btn-success btn-xs" onclick="App.handlers.downloadTemplate('all-in-one')">
                                     <i class="fas fa-file-excel"></i> 全量模板
                                 </button>
                                 <button class="btn btn-danger btn-xs" onclick="App.handlers.clearAllData()">
-                                    <i class="fas fa-trash-alt"></i> 清除全部数据
+                                    <i class="fas fa-trash-alt"></i> 清除基础资料
                                 </button>
                             </div>
                         </div>
@@ -1007,24 +1043,26 @@
                                 </button>
                             </div>
                             <button class="btn btn-primary w-full justify-center mt-3" id="btnConfirmImport" onclick="App.handlers.confirmImport()">
-                                <i class="fas fa-check"></i> 开始导入
+                                <i class="fas fa-check"></i> 预检文件
                             </button>
                         </div>
                         <!-- Import Result -->
-                        <div class="mt-4" id="importResultPanel" style="display: none;">
+                        <div class="mt-4" id="importResultPanel" aria-live="polite" style="display: none;">
                             <div class="p-3 rounded-lg mb-2" id="importSuccessAlert" style="display: none; background: #D1FAE5; color: #065F46;">
                                 <i class="fas fa-check-circle mr-1"></i> <span></span>
                             </div>
                             <div class="p-3 rounded-lg mb-2" id="importErrorAlert" style="display: none; background: #FEE2E2; color: #991B1B;">
                                 <i class="fas fa-exclamation-circle mr-1"></i> <span></span>
                             </div>
+                            <div class="text-sm space-y-1" id="importSheetSummary"></div>
+                            <button class="btn btn-success mt-3" id="btnCommitImport" style="display: none;" onclick="App.handlers.confirmImport(true)">确认整批导入</button>
                             <div class="card mt-2" id="importErrorTable" style="display: none;">
                                 <div class="card-header" style="padding: 10px 16px;">
                                     <h4 class="text-xs font-semibold text-gray-700">错误信息</h4>
                                 </div>
                                 <div class="card-body p-0" style="overflow-x: auto;">
                                     <table class="data-table">
-                                        <thead><tr><th>错误信息</th></tr></thead>
+                                        <thead><tr><th>工作表</th><th>行</th><th>列</th><th>错误信息</th></tr></thead>
                                         <tbody></tbody>
                                     </table>
                                 </div>
@@ -1044,59 +1082,33 @@
                     </div>
                 </div>
                 <!-- Export Section -->
-                <div class="card">
+                <div id="exportPanel" class="card">
                     <div class="card-header">
                         <h3 class="font-semibold text-gray-800"><i class="fas fa-file-export text-success mr-2"></i>数据导出</h3>
                     </div>
                     <div class="card-body">
-                        <div class="space-y-3">
-                            <div class="p-4 border border-gray-200 rounded-lg hover:border-primary hover:bg-blue-50 transition-all cursor-pointer" onclick="App.handlers.exportExcel()">
-                                <div class="flex items-center gap-3">
-                                    <div class="w-10 h-10 rounded-lg bg-green-100 flex items-center justify-center text-green-600">
-                                        <i class="fas fa-file-excel text-lg"></i>
-                                    </div>
-                                    <div class="flex-1">
-                                        <div class="font-medium text-gray-800 text-sm">Excel 导出</div>
-                                        <div class="text-xs text-gray-500 mt-0.5">导出排考结果为Excel文件，含多个工作表</div>
-                                    </div>
-                                    <i class="fas fa-download text-gray-400"></i>
-                                </div>
-                            </div>
-                            <div class="p-4 border border-gray-200 rounded-lg hover:border-primary hover:bg-blue-50 transition-all cursor-pointer" onclick="App.handlers.exportJSON()">
-                                <div class="flex items-center gap-3">
-                                    <div class="w-10 h-10 rounded-lg bg-blue-100 flex items-center justify-center text-blue-600">
-                                        <i class="fas fa-file-code text-lg"></i>
-                                    </div>
-                                    <div class="flex-1">
-                                        <div class="font-medium text-gray-800 text-sm">JSON 导出</div>
-                                        <div class="text-xs text-gray-500 mt-0.5">导出完整的排考数据为JSON格式</div>
-                                    </div>
-                                    <i class="fas fa-download text-gray-400"></i>
-                                </div>
-                            </div>
-                            <div class="p-4 border border-gray-200 rounded-lg hover:border-primary hover:bg-blue-50 transition-all cursor-pointer" onclick="App.handlers.exportSQL()">
-                                <div class="flex items-center gap-3">
-                                    <div class="w-10 h-10 rounded-lg bg-purple-100 flex items-center justify-center text-purple-600">
-                                        <i class="fas fa-database text-lg"></i>
-                                    </div>
-                                    <div class="flex-1">
-                                        <div class="font-medium text-gray-800 text-sm">SQL 导出</div>
-                                        <div class="text-xs text-gray-500 mt-0.5">导出排考数据为SQL INSERT语句</div>
-                                    </div>
-                                    <i class="fas fa-download text-gray-400"></i>
-                                </div>
-                            </div>
+                        <label class="form-label" for="exportVersion">导出范围</label>
+                        <select class="form-select mb-2" id="exportVersion">
+                            <option value="">现行考表</option>
+                        </select>
+                        <p class="text-xs text-gray-600 mb-4" id="exportScope" aria-live="polite"></p>
+                        <div class="flex flex-wrap gap-2">
+                            <button class="btn btn-primary" onclick="App.handlers.exportSelected('excel')">Excel 报表</button>
+                            <button class="btn btn-secondary" onclick="App.handlers.exportSelected('teacher-stats')">教师场次统计</button>
+                            <button class="btn btn-secondary" onclick="App.handlers.exportSelected('json')">JSON 明细</button>
+                            <button class="btn btn-secondary" onclick="App.handlers.exportSelected('sql')">SQL 明细</button>
                         </div>
+                        <p class="text-xs text-gray-600 mt-3">SQL 仅供在基础资料匹配的空白副本中核对排考明细。恢复数据请使用数据库备份。</p>
                         <!-- Excel Sheets Info -->
                         <div class="mt-4 p-3 bg-gray-50 rounded-lg">
                             <div class="text-xs font-semibold text-gray-600 mb-2">Excel 导出包含以下工作表：</div>
                             <div class="flex flex-wrap gap-1">
                                 <span class="badge badge-info">排考总览</span>
                                 <span class="badge badge-info">教师安排</span>
-                                <span class="badge badge-info">教室安排</span>
+                                <span class="badge badge-info">考场签到表</span>
                                 <span class="badge badge-info">班级安排</span>
-                                <span class="badge badge-info">课程详情</span>
-                                <span class="badge badge-info">约束报告</span>
+                                <span class="badge badge-info">流动监考巡查表</span>
+                                <span class="badge badge-info">教师监考场次统计表</span>
                             </div>
                         </div>
                     </div>
@@ -1167,6 +1179,6 @@
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/styles/github.min.css">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
 
-    <script src="/static/js/app.js?v=68"></script>
+    <script src="/static/js/app.js?v=72"></script>
 </body>
 </html>

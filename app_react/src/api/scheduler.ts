@@ -5,81 +5,54 @@
 import apiClient from './client';
 import type { ApiResponse } from './types';
 import type { SchedulerConfig } from '@/types';
+import type { GetJSON, PostJSON, Schema } from './contract';
 
-// 请求/响应类型
-export interface SchedulerRunRequest {
-  course_ids: number[];
-  strategy?: 'all' | 'public_only' | 'major_only';
-  fixed_teachers_per_room?: 1 | 2 | 3;
-  max_solve_time?: number;
-  max_proctor_days?: number;
-  no_cross_day?: boolean;
-  exam_start_date?: string;
-  exam_weeks?: number;
+export type SchedulerRunRequest = Schema['ScheduleRunRequest'];
+export type SchedulerRunResponse = Schema['ScheduleJob'];
+
+export function activeJob(job?: SchedulerRunResponse | null) {
+  return job?.status === 'pending' || job?.status === 'running';
 }
 
-export interface SchedulerRunResponse {
-  job_id: string;
-  status: 'pending' | 'running' | 'completed' | 'failed';
+/** 同一次提交及其重试使用同一编号。服务端按当前账号校验编号和请求内容。 */
+export function scheduleRequest(payload: SchedulerRunRequest): SchedulerRunRequest {
+  const key = crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    n => n.toString(16).padStart(2, '0')).join('');
+  return { ...payload, request_key: key };
 }
 
-export interface SchedulerProgress {
-  progress: number;
-  current_step: string;
-  logs: string[];
-  exam_count?: number;
-  conflict_count?: number;
+function checkedJob(job: SchedulerRunResponse, expectedId?: string) {
+  if (!job?.job_id || (expectedId && expectedId !== job.job_id) || typeof job.stage !== 'string' ||
+      !Number.isFinite(job.progress) || job.progress < 0 || job.progress > 100 ||
+      !['pending', 'running', 'failed', 'completed', 'completed_with_violations', 'cancelled', 'timed_out'].includes(job.status) ||
+      ((job.status === 'completed' || job.status === 'completed_with_violations') && !job.result)) {
+    throw new Error('排考任务响应不完整，请重新核对任务状态。');
+  }
+  return job;
 }
 
-// SSE 进度回调类型
-export type ProgressCallback = (progress: SchedulerProgress) => void;
-
-/**
- * 启动排考
- */
 export async function runScheduler(payload: SchedulerRunRequest): Promise<SchedulerRunResponse> {
-  const { data } = await apiClient.post<ApiResponse<SchedulerRunResponse>>('/scheduler/run', payload);
-  return data.data;
+  const { data } = await apiClient.post<PostJSON<'/api/scheduler/run'>>('/scheduler/run', payload);
+  return checkedJob(data.data);
 }
 
-/**
- * 获取排考状态（轮询）
- */
-export async function getSchedulerStatus(jobId: string): Promise<{
-  job_id: string;
-  status: 'pending' | 'running' | 'completed' | 'failed' | 'completed_with_violations';
-  created_at?: string;
-  result?: {
-    version_id: number;
-    version_no: string;
-    success: boolean;
-    exams_scheduled: number;
-    violations: number;
-    solve_time: string;
-  };
-  error?: string;
-}> {
-  const { data } = await apiClient.get<ApiResponse<{
-    job_id: string;
-    status: string;
-    created_at?: string;
-    result?: any;
-    error?: string;
-  }>>(`/scheduler/status/${jobId}`);
-  return {
-    ...data.data,
-    status: data.data.status as 'pending' | 'running' | 'completed' | 'failed' | 'completed_with_violations',
-  };
+export async function getLatestJob(signal?: AbortSignal) {
+  const { data } = await apiClient.get<GetJSON<'/api/scheduler/latest'>>('/scheduler/latest', { signal });
+  return data.data === null ? null : checkedJob(data.data);
 }
 
-/**
- * 应用排考版本
- */
-export async function applyVersion(versionId: number): Promise<{ success: boolean; message: string }> {
-  const { data } = await apiClient.post<ApiResponse<{ success: boolean; message: string }>>(
-    `/scheduler/apply/${versionId}`
+export async function getSchedulerStatus(jobId: string, signal?: AbortSignal) {
+  const { data } = await apiClient.get<GetJSON<'/api/scheduler/status/{job_id}'>>(
+    `/scheduler/status/${encodeURIComponent(jobId)}`, { signal }
   );
-  return data.data;
+  return checkedJob(data.data, jobId);
+}
+
+export async function cancelScheduler(jobId: string) {
+  const { data } = await apiClient.post<PostJSON<'/api/scheduler/cancel/{job_id}'>>(
+    `/scheduler/cancel/${encodeURIComponent(jobId)}`
+  );
+  return checkedJob(data.data, jobId);
 }
 
 /**
@@ -99,9 +72,7 @@ export async function saveSchedulerConfig(config: Partial<SchedulerConfig>): Pro
 }
 
 /**
- * 删除排考版本
- * - draft: 直接删除版本记录
- * - published: 同时删除关联的考试数据
+ * 仅允许管理员删除无关联记录的草稿。
  */
 export async function deleteScheduleVersion(versionId: number): Promise<{ deleted_exams: number }> {
   const { data } = await apiClient.delete<ApiResponse<{ deleted_exams: number }>>(

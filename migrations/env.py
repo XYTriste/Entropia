@@ -1,85 +1,52 @@
-"""
-考试排考系统 - Alembic 环境配置
+"""Alembic 环境。命令行使用同步数据库，初始化与测试可注入同一事务的连接。"""
 
-从 app.config 读取数据库同步 URL，支持在线/离线迁移。
-"""
-
-import asyncio
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import pool
+from sqlalchemy import create_engine, pool
 from sqlalchemy.engine import Connection
-from sqlalchemy.ext.asyncio import async_engine_from_config
 
-from app.config import get_settings
+from app.db_url import database_url
 from app.models import Base
 
-# Alembic Config 对象
 config = context.config
-
-# 读取日志配置
-if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
-
-# 目标元数据 (用于 autogenerate)
 target_metadata = Base.metadata
 
-# 获取数据库配置
-settings = get_settings()
-sync_database_url = settings.DATABASE_SYNC_URL
+if config.config_file_name and "connection" not in config.attributes:
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 
 def run_migrations_offline() -> None:
-    """离线模式: 不连接数据库直接生成 SQL 脚本。"""
-    url = sync_database_url
+    """只编译 SQL，不连接数据库。"""
     context.configure(
-        url=url,
+        url=config.attributes.get("url") or "postgresql://",
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
     )
-
     with context.begin_transaction():
         context.run_migrations()
 
 
 def do_run_migrations(connection: Connection) -> None:
-    """在线模式执行迁移的核心逻辑。"""
     context.configure(connection=connection, target_metadata=target_metadata)
-
     with context.begin_transaction():
         context.run_migrations()
 
 
-async def run_async_migrations() -> None:
-    """异步引擎在线迁移 (使用 asyncpg)。"""
-    configuration = config.get_section(config.config_ini_section, {})
-    configuration["sqlalchemy.url"] = sync_database_url
-
-    connectable = async_engine_from_config(
-        configuration,
-        prefix="sqlalchemy.",
-        poolclass=pool.NullPool,
-    )
-
-    async with connectable.connect() as connection:
-        await connection.run_sync(do_run_migrations)
-
-    await connectable.dispose()
-
-
 def run_migrations_online() -> None:
-    """在线模式入口。"""
-    # 使用同步引擎直接执行 (最简单)
-    from sqlalchemy import create_engine
-
-    connectable = create_engine(sync_database_url, poolclass=pool.NullPool)
-
-    with connectable.connect() as connection:
+    """注入的连接由调用方管理，避免测试和初始化意外连接其他数据库。"""
+    connection = config.attributes.get("connection")
+    if connection is not None:
         do_run_migrations(connection)
+        return
 
-    connectable.dispose()
+    engine = create_engine(database_url(), poolclass=pool.NullPool)
+    try:
+        with engine.connect() as connection:
+            do_run_migrations(connection)
+    finally:
+        engine.dispose()
 
 
 if context.is_offline_mode():

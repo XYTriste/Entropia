@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from app.engine.validation import ValidationReport
 
 
 # ============================================================
@@ -30,7 +33,7 @@ class Classroom:
     id: int
     name: str
     capacity: int
-    room_type: Literal["regular", "tiered"]  # 阶梯教室
+    room_type: Literal["regular", "tiered", "lecture"]  # 阶梯教室
     is_active: bool
     floor: int = 1  # 楼层，用于同楼层优先约束
 
@@ -46,6 +49,7 @@ class Class:
     student_count: int
     grade: int
     major_id: int
+    student_ids: tuple[int, ...] = ()  # 已知班级成员，人数仍以 student_count 为准
 
 
 # ============================================================
@@ -147,6 +151,9 @@ class Exam:
     course: Course | None = None
     classroom_assignments: list[ExamClassroom] = field(default_factory=list)
     teacher_assignments: list[ExamTeacher] = field(default_factory=list)
+    time_slot: TimeSlot | None = None
+    is_locked: bool = False
+    preserved: bool = False  # 本次从父版本原样保留，固定岗和巡考也不可重排
 
 
 # ============================================================
@@ -215,3 +222,4 @@ class SchedulingResult:
     conflict_report: ConflictReport  # 冲突分析
     solve_time: float  # 求解耗时(秒)
     raw_exams: list[Exam] = field(default_factory=list)  # 原始考试对象（含A/B独立记录）
+    validation: ValidationReport | None = None

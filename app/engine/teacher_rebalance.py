@@ -14,6 +14,7 @@
 """
 
 from collections import defaultdict
+from datetime import date
 
 from ortools.sat.python import cp_model
 
@@ -41,10 +42,12 @@ def rebalance_fixed_teachers(
     # ============================================================
     slots: list[dict] = []
     # 记录每位教师在原始分配中已监考的 fixed 日期，用于连续性软约束
-    orig_fixed_days: dict[int, set[int]] = {t.id: set() for t in teachers}
+    orig_fixed_days: dict[int, set[date | str | int]] = {t.id: set() for t in teachers}
     for exam in all_exams:
         ts_id = exam.time_slot_id if exam.time_slot else None
-        dow = exam.time_slot.day_of_week if exam.time_slot else None
+        day = getattr(exam.time_slot, "exam_date", None) or getattr(
+            exam.time_slot, "day_of_week", None
+        )
 
         # 按教室统计当前固定监考人数
         fixed_by_room: dict[int, int] = defaultdict(int)
@@ -52,8 +55,8 @@ def rebalance_fixed_teachers(
             role = ta.role.value if hasattr(ta.role, "value") else ta.role
             if role == "fixed" and ta.classroom_id is not None:
                 fixed_by_room[ta.classroom_id] += 1
-                if dow is not None and ta.teacher_id in orig_fixed_days:
-                    orig_fixed_days[ta.teacher_id].add(dow)
+                if day is not None and ta.teacher_id in orig_fixed_days:
+                    orig_fixed_days[ta.teacher_id].add(day)
 
         for cid, needed in fixed_by_room.items():
             if needed > 0:
@@ -61,7 +64,7 @@ def rebalance_fixed_teachers(
                     "exam": exam,
                     "classroom_id": cid,
                     "time_slot_id": ts_id,
-                    "day_of_week": dow,
+                    "day": day,
                     "needed": needed,
                 })
 
@@ -117,15 +120,15 @@ def rebalance_fixed_teachers(
             model.Add(y_vars[(tid, ts_id)] <= assigned_in_ts)
             model.Add(y_vars[(tid, ts_id)] * len(s_indices) >= assigned_in_ts)
 
-    # 按 day_of_week 分组时段
-    ts_ids_by_day: dict[int | None, list[int]] = defaultdict(list)
+    # 不同周的同一星期要分开计数，只有无日期的旧单周模板按星期分组。
+    ts_ids_by_day: dict[date | str | int | None, list[int]] = defaultdict(list)
     for ts_id, s_indices in slots_by_time.items():
         if ts_id is None:
             continue
-        day = slots[s_indices[0]]["day_of_week"] if s_indices else None
+        day = slots[s_indices[0]]["day"] if s_indices else None
         ts_ids_by_day[day].append(ts_id)
 
-    teacher_day_vars: dict[int, list[tuple[int, cp_model.IntVar]]] = {}
+    teacher_day_vars: dict[int, list[tuple[date | str | int, cp_model.IntVar]]] = {}
     for tid in teacher_ids:
         day_used_vars = []
         for day, ts_ids in ts_ids_by_day.items():

@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { X, Download, FileSpreadsheet, FileJson, FileCode } from 'lucide-react';
-
-export type ExportFormat = 'excel' | 'json' | 'sql';
+import { X, Download, FileSpreadsheet, FileJson, FileCode, Users } from 'lucide-react';
+import { toast } from 'sonner';
+import { exportSchedule, importExportError, type ExportFormat } from '@/api/importExport';
 
 interface ExportModalProps {
   open: boolean;
@@ -9,7 +9,6 @@ interface ExportModalProps {
   versionId: number | null;
   versionNo: string;
   versionStatus: string | null;
-  onExport: (format: ExportFormat, versionId: number | null) => void;
 }
 
 const formatOptions: { value: ExportFormat; label: string; desc: string; icon: typeof FileSpreadsheet }[] = [
@@ -28,9 +27,10 @@ const formatOptions: { value: ExportFormat; label: string; desc: string; icon: t
   {
     value: 'sql',
     label: 'SQL',
-    desc: 'INSERT 语句，可导入其他数据库',
+    desc: '排考数据脚本',
     icon: FileCode,
   },
+  { value: 'teacher-stats', label: '教师统计', desc: '按教师汇总监考工作量', icon: Users },
 ];
 
 export default function ExportModal({
@@ -39,17 +39,25 @@ export default function ExportModal({
   versionId,
   versionNo,
   versionStatus,
-  onExport,
 }: ExportModalProps) {
   const [selectedFormat, setSelectedFormat] = useState<ExportFormat>('excel');
   const [exportAll, setExportAll] = useState(!versionId);
+  const [downloading, setDownloading] = useState(false);
 
   if (!open) return null;
 
-  const handleExport = () => {
-    const targetVersionId = exportAll ? null : versionId;
-    onExport(selectedFormat, targetVersionId);
-    onClose();
+  const handleExport = async () => {
+    if (downloading || (!exportAll && !versionId)) return;
+    setDownloading(true);
+    try {
+      await exportSchedule(selectedFormat, exportAll ? null : versionId, exportAll ? null : versionStatus);
+      toast.success('文件已生成，请核对导出版本。');
+      onClose();
+    } catch (error) {
+      toast.error(importExportError(error, '导出失败，请核对版本。'), { id: 'access-denied' });
+    } finally {
+      setDownloading(false);
+    }
   };
 
   return (
@@ -87,7 +95,12 @@ export default function ExportModal({
 
         {/* Content */}
         <div className="p-6 space-y-5">
-          {/* Version Selection */}
+          <p className="text-sm text-amber-700 dark:text-amber-300">
+            {!exportAll && versionStatus === 'draft'
+              ? '草稿可能仅包含部分课程，请勿作为正式考表分发。'
+              : !exportAll && versionStatus === 'archived' ? '归档版本可能与现行考表不同。' : '请核对版本和批次后再使用。'}
+            {!exportAll && '快照不完整时无法导出。'}
+          </p>
           <div className="space-y-3">
             <label className="text-sm font-medium text-[#1F2328] dark:text-[#E6EDF3]">
               选择版本
@@ -98,15 +111,16 @@ export default function ExportModal({
                   type="radio"
                   name="version"
                   checked={exportAll}
+                    disabled={downloading}
                   onChange={() => setExportAll(true)}
                   className="w-4 h-4 text-[#D4A373] focus:ring-[#D4A373] focus:ring-offset-0"
                 />
                 <div>
                   <div className="text-sm font-medium text-[#1F2328] dark:text-[#E6EDF3]">
-                    导出全部已排考数据
+                    导出现行考表
                   </div>
                   <div className="text-xs text-[#8C959F] dark:text-[#8B949E]">
-                    导出所有已发布的考试记录
+                    不包含草稿或归档
                   </div>
                 </div>
               </label>
@@ -117,15 +131,16 @@ export default function ExportModal({
                     type="radio"
                     name="version"
                     checked={!exportAll}
+                      disabled={downloading}
                     onChange={() => setExportAll(false)}
                     className="w-4 h-4 text-[#D4A373] focus:ring-[#D4A373] focus:ring-offset-0"
                   />
                   <div>
                     <div className="text-sm font-medium text-[#1F2328] dark:text-[#E6EDF3]">
-                      导出版本：{versionNo}
+                      版本 #{versionId} · {versionNo}
                     </div>
                     <div className="text-xs text-[#8C959F] dark:text-[#8B949E]">
-                      状态：{versionStatus === 'published' ? '已发布' : versionStatus}
+                      {versionStatus === 'published' ? '已发布' : versionStatus === 'draft' ? '草稿' : '历史版本'}
                     </div>
                   </div>
                 </label>
@@ -138,13 +153,14 @@ export default function ExportModal({
             <label className="text-sm font-medium text-[#1F2328] dark:text-[#E6EDF3]">
               选择格式
             </label>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 gap-2">
               {formatOptions.map((option) => {
                 const Icon = option.icon;
                 const isSelected = selectedFormat === option.value;
                 return (
                   <button
                     key={option.value}
+                    disabled={downloading}
                     onClick={() => setSelectedFormat(option.value)}
                     className={`p-3 rounded-xl border transition-all text-left ${
                       isSelected
@@ -187,10 +203,11 @@ export default function ExportModal({
           </button>
           <button
             onClick={handleExport}
+            disabled={downloading}
             className="flex items-center gap-2 px-5 py-2 bg-[#D4A373] hover:bg-[#C4956A] text-white rounded-xl text-sm font-medium transition-colors"
           >
             <Download size={16} />
-            导出
+            {downloading ? '生成中…' : '导出'}
           </button>
         </div>
       </div>

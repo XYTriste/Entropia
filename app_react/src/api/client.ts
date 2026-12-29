@@ -1,84 +1,51 @@
-/**
- * API 客户端配置
- * 统一处理请求拦截、响应拦截、错误处理
- */
-
-import type { AxiosInstance, AxiosError, InternalAxiosRequestConfig, AxiosResponse } from 'axios';
 import axios from 'axios';
+import { toast } from 'sonner';
 
-// API 基础 URL 配置
-// 开发环境：通过 Vite 代理转发（留空，使用相对路径）
-// 生产环境：可设置为完整后端地址（如 https://api.example.com）
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
+// Basic 凭据由浏览器管理。只接受同源路径前缀，本地开发由 Vite 代理 /api。
+function apiBase(value?: string) {
+  if (!value) return '';
+  try {
+    const url = new URL(value, window.location.origin);
+    if (url.origin === window.location.origin && !url.username && !url.password) {
+      const path = url.pathname.replace(/\/+$/, '');
+      if (!path.startsWith('//')) return path;
+    }
+  } catch {
+    // 旧配置或无效地址均回到当前站点。
+  }
+  return '';
+}
+
+export const API_BASE_URL = apiBase(import.meta.env.VITE_API_BASE_URL);
 export const API_PREFIX = '/api';
-
-// 创建 axios 实例
-const apiClient: AxiosInstance = axios.create({
-  baseURL: `${API_BASE_URL}${API_PREFIX}`,
-  timeout: 30000, // 30 秒默认超时
-  headers: {
-    'Content-Type': 'application/json',
-  },
+const apiClient = axios.create({
+  baseURL: API_BASE_URL + API_PREFIX,
+  timeout: 30000,
 });
 
-// 请求拦截器
-apiClient.interceptors.request.use(
-  (config: InternalAxiosRequestConfig) => {
-    // 可在此添加认证 token
-    // const token = localStorage.getItem('token');
-    // if (token && config.headers) {
-    //   config.headers.Authorization = `Bearer ${token}`;
-    // }
-    console.log(`[API Request] ${config.method?.toUpperCase()} ${config.url}`);
-    return config;
-  },
-  (error: AxiosError) => {
-    console.error('[API Request Error]', error);
-    return Promise.reject(error);
+export function requestError(error: unknown, fallback: string): string {
+  if (!axios.isAxiosError(error)) return fallback;
+  const detail = error.response?.data?.detail;
+  if (typeof detail === 'string') return detail;
+  switch (error.response?.status) {
+    case 401: return '请在浏览器登录窗口输入个人账号和访问码。';
+    case 403: return '当前账号没有执行此操作的权限。';
+    case 503: return '服务暂不可用，请联系管理员检查账号配置。';
+    default: return fallback;
   }
-);
+}
 
-// 响应拦截器
 apiClient.interceptors.response.use(
-  (response: AxiosResponse) => {
-    console.log(`[API Response] ${response.config.url} - ${response.status}`);
-    return response;
-  },
-  (error: AxiosError) => {
-    if (error.response) {
-      // 服务器返回错误状态码
-      const status = error.response.status;
-      const data = error.response.data as Record<string, unknown>;
-      
-      console.error(`[API Error] ${status}:`, data);
-
-      switch (status) {
-        case 400:
-          console.error('请求参数错误:', data);
-          break;
-        case 401:
-          console.error('未授权，请重新登录');
-          // 可触发重新登录逻辑
-          // window.location.href = '/login';
-          break;
-        case 403:
-          console.error('权限不足');
-          break;
-        case 404:
-          console.error('资源不存在');
-          break;
-        case 500:
-          console.error('服务器内部错误');
-          break;
-        default:
-          console.error('请求失败:', data);
+  response => response,
+  error => {
+    if (axios.isAxiosError(error)) {
+      const status = error.response?.status;
+      if (status === 401 && error.config?.url !== '/session') {
+        window.dispatchEvent(new Event('session-expired'));
       }
-    } else if (error.request) {
-      // 请求已发出但没有收到响应
-      console.error('[API Error] 网络连接失败，请检查网络');
-    } else {
-      // 请求配置出错
-      console.error('[API Error]', error.message);
+      if ((status === 403 || status === 409) && error.config?.url !== '/session') {
+        toast.error(requestError(error, '操作已被阻止。'), { id: 'access-denied' });
+      }
     }
     return Promise.reject(error);
   }

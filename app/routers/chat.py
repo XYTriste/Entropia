@@ -8,16 +8,14 @@ AI 聊天助手路由
 
 import asyncio
 import json
-import os
 import re
 from typing import AsyncGenerator, Optional
 
-from dotenv import load_dotenv
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-load_dotenv()
+from app.config import get_ai_settings
 
 router = APIRouter(tags=["AI 助手"])
 
@@ -182,13 +180,8 @@ GENERAL_TEMPLATES = {
 # ============================================================
 
 def is_deepseek_mode() -> bool:
-    """检查是否启用 DeepSeek 模式
-
-    优先读取环境变量（Docker env_file 或 os.environ），
-    本地开发时通过 load_dotenv() 从 .env 文件读取
-    """
-    load_dotenv()  # 本地开发时从 .env 加载；Docker 环境下变量已通过 env_file 注入，此调用无害
-    return os.getenv("USE_DEEPSEEK", "false").lower() == "true"
+    """只在明确启用时使用外部服务。"""
+    return get_ai_settings().USE_DEEPSEEK
 
 
 # ============================================================

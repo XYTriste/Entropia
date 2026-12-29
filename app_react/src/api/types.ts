@@ -6,7 +6,7 @@
 export interface ApiResponse<T = unknown> {
   data: T;
   message?: string;
-  success: boolean;
+  code: number;
 }
 
 /** 分页响应 */

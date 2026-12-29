@@ -8,7 +8,7 @@ import enum
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import DateTime, Enum, Integer, String, Text
+from sqlalchemy import DateTime, Enum, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -29,6 +29,19 @@ class ScheduleVersion(Base):
     __table_args__ = (
         {"comment": "排考版本表"},
     )
+
+    # 旧版本没有受信的批次、来源与输入快照，迁移时全部保留为空。
+    period_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("exam_periods.id", name="fk_schedule_versions_period_id"), index=True
+    )
+    parent_version_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("schedule_versions.id", name="fk_schedule_versions_parent_version_id"), index=True
+    )
+    base_revision: Mapped[Optional[int]] = mapped_column(Integer)
+    operator: Mapped[Optional[str]] = mapped_column(String(50))
+    reason: Mapped[Optional[str]] = mapped_column(Text)
+    kind: Mapped[Optional[str]] = mapped_column(String(32))
+    inputs_snapshot: Mapped[Optional[str]] = mapped_column(Text)
 
     # 版本号 (如 2024-01-15-001)
     version_no: Mapped[str] = mapped_column(

@@ -33,6 +33,18 @@ COPY requirements.txt .
 RUN pip install --upgrade pip && \
     pip install -r requirements.txt
 
+# 独立测试镜像。无需启动数据库、挂载 .env 或在运行时镜像安装测试工具。
+FROM builder AS test
+WORKDIR /app
+COPY requirements-dev.txt ./
+RUN pip install -r requirements-dev.txt && pip check
+COPY app/ ./app/
+COPY scripts/ ./scripts/
+COPY migrations/ ./migrations/
+COPY tests/ ./tests/
+COPY alembic.ini pytest.ini export_results.py ./
+CMD ["python", "-m", "pytest", "-q"]
+
 # --------------------------------------------
 # 阶段二：runtime - 最小化运行镜像
 # --------------------------------------------
@@ -65,7 +77,7 @@ RUN groupadd -r scheduler && useradd -r -g scheduler scheduler \
 # 复制应用代码（保持目录结构）
 COPY --chown=scheduler:scheduler app/ ./app/
 COPY --chown=scheduler:scheduler scripts/ ./scripts/
-COPY --chown=scheduler:scheduler alembic.ini ./
+COPY --chown=scheduler:scheduler alembic.ini export_results.py ./
 COPY --chown=scheduler:scheduler migrations/ ./migrations/
 
 # 暴露应用端口

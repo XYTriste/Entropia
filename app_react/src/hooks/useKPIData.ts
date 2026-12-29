@@ -9,7 +9,7 @@ import { getKPIData, type KPIDataResponse } from '@/api/kpi';
 
 export interface KPIDataItem {
   label: string;
-  value: number;
+  value: number | null;
   unit: string;
   color: 'blue' | 'green' | 'purple' | 'red' | 'yellow' | 'orange';
   hasAlert?: boolean;
@@ -52,11 +52,11 @@ function transformKPIData(data: KPIDataResponse): KPIDataItem[] {
       color: 'purple',
     },
     {
-      label: '排考冲突告警',
-      value: data.conflict_count,
-      unit: '项',
-      color: 'red',
-      hasAlert: data.conflict_count > 0,
+      label: '冲突校验',
+      value: data.validation_status === 'passed' ? data.conflict_count : null,
+      unit: data.validation_status === 'passed' && data.conflict_count !== null ? '项' : '',
+      color: 'yellow',
+      hasAlert: (data.conflict_count ?? 0) > 0,
     },
     {
       label: '考生人次流量',
@@ -78,6 +78,7 @@ function transformKPIData(data: KPIDataResponse): KPIDataItem[] {
  */
 export function useKPIData() {
   const [kpiData, setKPIData] = useState<KPIDataItem[]>([]);
+  const [validationStatus, setValidationStatus] = useState<KPIDataResponse['validation_status']>('unverified');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
 
@@ -88,8 +89,10 @@ export function useKPIData() {
 
       const data = await getKPIData();
       const transformedData = transformKPIData(data);
+      setValidationStatus(data.validation_status);
       setKPIData(transformedData);
     } catch (err) {
+      setValidationStatus('unverified');
       setError(err instanceof Error ? err : new Error('获取 KPI 数据失败'));
       console.error('Failed to fetch KPI data:', err);
     } finally {
@@ -103,6 +106,7 @@ export function useKPIData() {
 
   return {
     kpiData,
+    validationStatus,
     loading,
     error,
     refetch: fetchKPIData,

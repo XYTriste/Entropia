@@ -9,21 +9,22 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.crud import classroom as classroom_crud
+from app.crud.pagination import read_page
 from app.database import get_db
+from app.schemas.base_pages import PageWithStats
+from app.schemas.responses import Result
 from app.models.classroom import Classroom
 from app.models.exam import Exam
 from app.models.exam_classroom import ExamClassroom
 from app.models.exam_teacher import ExamTeacher
 from app.models.exam_classroom_class import ExamClassroomClass
-from app.models.course import Course
-from app.models.time_slot import TimeSlot
 from app.schemas.classroom import ClassroomCreate, ClassroomResponse, ClassroomUpdate
 from sqlalchemy.orm import selectinload
 
 router = APIRouter()
 
 
-@router.get("/", response_model=dict)
+@router.get("/", response_model=Result[PageWithStats[ClassroomResponse]])
 async def list_classrooms(
     db: AsyncSession = Depends(get_db),
     skip: int = Query(0, ge=0),
@@ -43,21 +44,17 @@ async def list_classrooms(
     if is_active is not None:
         query = query.where(Classroom.is_active == is_active)
 
-    count_query = select(func.count()).select_from(query.subquery())
-    count_result = await db.execute(count_query)
-    total = count_result.scalar_one() or 0
-
-    if not all:
-        query = query.offset(skip).limit(limit)
-    query = query.order_by(Classroom.id)
-    result = await db.execute(query)
-    items = result.scalars().all()
+    total, stats, items = await read_page(
+        db, query, Classroom.id, skip, limit, all,
+        total_capacity=func.coalesce(func.sum(Classroom.capacity), 0),
+    )
 
     return {
         "code": 0,
         "message": "success",
         "data": {
             "total": total,
+            "stats": stats,
             "items": [ClassroomResponse.model_validate(r).model_dump() for r in items],
             "skip": skip,
             "limit": limit,

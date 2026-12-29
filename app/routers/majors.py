@@ -9,7 +9,10 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.crud import major as major_crud
+from app.crud.pagination import read_page
 from app.database import get_db
+from app.schemas.base_pages import BasePage
+from app.schemas.responses import Result
 from app.models.class_ import Class
 from app.models.exam import Exam, ExamStatus
 from app.models.exam_classroom import ExamClassroom
@@ -20,7 +23,7 @@ from app.schemas.major import MajorCreate, MajorResponse, MajorUpdate
 router = APIRouter()
 
 
-@router.get("/", response_model=dict)
+@router.get("/", response_model=Result[BasePage[MajorResponse]])
 async def list_majors(
     db: AsyncSession = Depends(get_db),
     skip: int = Query(0, ge=0),
@@ -33,15 +36,7 @@ async def list_majors(
     if search:
         query = query.where(Major.name.ilike(f"%{search}%"))
 
-    count_query = select(func.count()).select_from(query.subquery())
-    count_result = await db.execute(count_query)
-    total = count_result.scalar_one() or 0
-
-    if not all:
-        query = query.offset(skip).limit(limit)
-    query = query.order_by(Major.id)
-    result = await db.execute(query)
-    items = result.scalars().all()
+    total, _, items = await read_page(db, query, Major.id, skip, limit, all)
 
     return {
         "code": 0,

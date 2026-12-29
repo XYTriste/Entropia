@@ -3,95 +3,51 @@
  */
 
 import apiClient from './client';
-import type { ApiResponse, PaginatedResponse } from './types';
+import type { GetJSON, PostJSON, Schema } from './contract';
 import type { TimeSlot } from '@/types';
 
-// 请求/响应类型
-export interface TimeSlotCreate {
-  code: string;
-  name: string;
-  start_time: string;
-  end_time: string;
-  day_of_week: number;
+export type ExamPeriod = Schema['PeriodInfo'];
+
+export async function getPeriods(): Promise<ExamPeriod[]> {
+  const { data } = await apiClient.get<GetJSON<'/api/time-slots/periods'>>('/time-slots/periods');
+  return data.data.items;
 }
 
-export interface TimeSlotUpdate extends Partial<TimeSlotCreate> {}
+export async function getTimeSlots(periodId?: number): Promise<TimeSlot[]> {
+  const { data } = await apiClient.get<GetJSON<'/api/time-slots/'>>('/time-slots/', { params: periodId ? { period_id: periodId } : undefined });
+  return data.data.items.map(toTimeSlot);
+}
 
-/**
- * 获取时段列表
- */
-export async function getTimeSlots(): Promise<TimeSlot[]> {
-  const { data } = await apiClient.get<{
-    code: number;
-    data: { total: number; items: any[] };
-  }>('/time-slots/');
-  return data.data.items.map((item) => ({
+export async function getTemplates(signal: AbortSignal) {
+  const { data } = await apiClient.get<GetJSON<'/api/time-slots/'>>('/time-slots/', {
+    params: { templates_only: true }, signal,
+  });
+  return data.data.items.map(toTimeSlot);
+}
+
+export function toTimeSlot(item: Schema['SlotUsage']): TimeSlot {
+  return {
     id: item.id,
-    code: item.code,
-    name: item.name,
+    code: item.slot_code,
+    name: [item.exam_date || item.day_name, item.slot_code].join(' '),
     startTime: item.start_time,
     endTime: item.end_time,
     dayOfWeek: item.day_of_week,
-    examDate: item.exam_date,
-    dateLabel: item.date_label,
-  }));
-}
-
-/**
- * 获取单个时段
- */
-export async function getTimeSlot(id: number): Promise<TimeSlot> {
-  const { data } = await apiClient.get<ApiResponse<TimeSlot>>(`/time-slots/${id}`);
-  return data.data;
-}
-
-/**
- * 创建时段
- */
-export async function createTimeSlot(payload: TimeSlotCreate): Promise<TimeSlot> {
-  const { data } = await apiClient.post<ApiResponse<TimeSlot>>('/time-slots/', payload);
-  return data.data;
-}
-
-/**
- * 更新时段
- */
-export async function updateTimeSlot(id: number, payload: TimeSlotUpdate): Promise<TimeSlot> {
-  const { data } = await apiClient.put<ApiResponse<TimeSlot>>(`/time-slots/${id}`, payload);
-  return data.data;
-}
-
-/**
- * 删除时段
- */
-export async function deleteTimeSlot(id: number): Promise<void> {
-  await apiClient.delete(`/time-slots/${id}`);
-}
-
-/**
- * 批量创建时段
- */
-export async function bulkCreateTimeSlots(payloads: TimeSlotCreate[]): Promise<TimeSlot[]> {
-  const { data } = await apiClient.post<ApiResponse<TimeSlot[]>>('/time-slots/bulk', payloads);
-  return data.data;
+    periodId: item.period_id ?? undefined,
+    isContinuous: item.is_continuous === true,
+    examDate: item.exam_date ?? undefined,
+    dateLabel: item.date_label ?? undefined,
+  };
 }
 
 /**
  * 根据起始日期和周数生成考试时段
  */
-export async function generateTimeSlots(startDate: string, weeks: number): Promise<TimeSlot[]> {
-  const { data } = await apiClient.post<ApiResponse<{ total: number; items: any[] }>>('/time-slots/generate', {
+export async function generateTimeSlots(startDate: string, weeks: number, newPeriod = false) {
+  const { data } = await apiClient.post<PostJSON<'/api/time-slots/generate'>>('/time-slots/generate', {
     start_date: startDate,
     weeks,
-  });
-  return data.data.items.map((item) => ({
-    id: item.id,
-    code: item.code,
-    name: item.name,
-    startTime: item.start_time,
-    endTime: item.end_time,
-    dayOfWeek: item.day_of_week,
-    examDate: item.exam_date,
-    dateLabel: item.date_label,
-  }));
+    new_period: newPeriod,
+  } satisfies Schema['TimeSlotGenerateRequest']);
+  return data.data;
 }

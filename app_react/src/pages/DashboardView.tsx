@@ -9,21 +9,22 @@ import {
   Send,
   Bot,
   User,
-  CheckCircle2,
   AlertTriangle,
 } from 'lucide-react';
 import RollingNumber from '@/components/RollingNumber';
-import { useKPIData, type KPIDataItem } from '@/hooks/useKPIData';
-import { chat, type ChatMessage as ChatMsgType } from '@/api/chat';
+import { useKPIData } from '@/hooks/useKPIData';
+import { chat } from '@/api/chat';
+import { API_BASE_URL } from '@/api/client';
+import { useAccess } from '@/components/SessionGate';
 import type { ChatMessage } from '@/types';
 import MarkdownIt from 'markdown-it';
 
 // Markdown 渲染器（组件外部单例，避免重复创建）
 const md = new MarkdownIt({
-  html: true,
+  html: false,
   breaks: true,
   linkify: true,
-});
+}).disable('image');
 
 const kpiColors: Record<string, { bg: string; text: string; glow?: string }> = {
   blue: { bg: 'rgba(99, 149, 195, 0.08)', text: '#6395C3' },
@@ -35,27 +36,28 @@ const kpiColors: Record<string, { bg: string; text: string; glow?: string }> = {
 };
 
 const quickActions = [
-  { label: '开始排考', path: '/scheduler', icon: Play, color: '#6395C3' },
+  { label: '生成草稿', path: '/scheduler', icon: Play, color: '#6395C3' },
   { label: '查看结果', path: '/results', icon: BarChart3, color: '#6B9B8A' },
-  { label: '手动微调', path: '/adjustments', icon: Edit3, color: '#C5AC74' },
-  { label: '导入数据', path: '/import-export', icon: Upload, color: '#9C81AF' },
+  { label: '调整考表', path: '/adjustments', icon: Edit3, color: '#C5AC74' },
+  { label: '导入导出', path: '/import-export', icon: Upload, color: '#9C81AF' },
   { label: '基础数据', path: '/base-data', icon: Settings, color: '#C9916B' },
 ];
 
 export default function DashboardView() {
   const navigate = useNavigate();
+  const { isAdmin, canWrite } = useAccess();
   const [clock, setClock] = useState(new Date());
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [inputValue, setInputValue] = useState('');
   const [isTyping, setIsTyping] = useState(false);
-  const [isBackendOnline, setIsBackendOnline] = useState(true);  // 后端服务状态
+  const [isBackendOnline, setIsBackendOnline] = useState(false);  // 后端服务状态
   const chatEndRef = useRef<HTMLDivElement>(null);
-  const { kpiData, loading: kpiLoading } = useKPIData();
+  const { kpiData, validationStatus, loading: kpiLoading, error: kpiError } = useKPIData();
 
   // 检测后端服务状态
   const checkBackendStatus = useCallback(async () => {
     try {
-      const response = await fetch('/api/chat/status', {
+      const response = await fetch(`${API_BASE_URL}/api/chat/status`, {
         method: 'GET',
         signal: AbortSignal.timeout(3000),  // 3秒超时
       });
@@ -67,10 +69,11 @@ export default function DashboardView() {
 
   // 初始检测 + 定期轮询（每30秒）
   useEffect(() => {
+    if (!isAdmin) return;
     checkBackendStatus();
     const interval = setInterval(checkBackendStatus, 30000);
     return () => clearInterval(interval);
-  }, [checkBackendStatus]);
+  }, [checkBackendStatus, isAdmin]);
 
   // 添加欢迎消息
   useEffect(() => {
@@ -78,7 +81,7 @@ export default function DashboardView() {
       setChatMessages([{
         id: 'welcome',
         role: 'assistant',
-        content: '您好！我是排考小助手。我可以帮您查询教室、安排考试等。请问有什么可以帮您的吗？',
+        content: '您好！我是排考小助手。请勿发送个人凭据或学生隐私信息。',
         timestamp: new Date(),
       }]);
     }
@@ -106,7 +109,7 @@ export default function DashboardView() {
   const { dateStr, timeStr } = formatClock(clock);
 
   const handleSendMessage = () => {
-    if (!inputValue.trim()) return;
+    if (!isAdmin || !inputValue.trim() || isTyping) return;
 
     const userMsg: ChatMessage = {
       id: Date.now().toString(),
@@ -227,10 +230,10 @@ export default function DashboardView() {
                       className="font-display text-3xl font-semibold"
                       style={{ color: colors.text }}
                     >
-                      <RollingNumber
+                      {kpi.value === null ? '未校验' : <RollingNumber
                         target={kpi.value}
                         decimals={kpi.unit === '%' ? 1 : 0}
-                      />
+                      />}
                     </span>
                     <span className="text-sm text-[#8C959F] dark:text-[#8B949E]">{kpi.unit}</span>
                   </div>
@@ -241,9 +244,9 @@ export default function DashboardView() {
         </div>
 
         {/* Middle Section: Chat + Gauges */}
-        <div className="grid grid-cols-1 lg:grid-cols-[1fr_320px] gap-4 md:gap-6">
+        <div className={isAdmin ? "grid grid-cols-1 lg:grid-cols-[1fr_320px] gap-4 md:gap-6" : ""}>
           {/* Chat Assistant */}
-          <div className="glass-card rounded-3xl overflow-hidden flex flex-col" style={{ minHeight: 624 }}>
+          {isAdmin && <div className="glass-card rounded-3xl overflow-hidden flex flex-col" style={{ minHeight: 624 }}>
             <div className="px-6 py-4 border-b border-[#F3F4F6] dark:border-[#30363D] flex items-center gap-2">
               <Bot size={18} className="text-[#D4A373]" />
               <span className="font-display text-base font-medium text-[#1F2328] dark:text-[#E6EDF3]">
@@ -332,13 +335,13 @@ export default function DashboardView() {
                 </button>
               </div>
             </div>
-          </div>
+          </div>}
 
           {/* Gauge Panel */}
-          <div className="space-y-4">
+          <div className={isAdmin ? "space-y-4" : "grid grid-cols-1 sm:grid-cols-2 gap-4"}>
             <div className="glass-card rounded-3xl p-6">
               <h3 className="font-display text-sm font-medium text-[#8C959F] dark:text-[#8B949E] mb-4 text-center">
-                排考完成度
+                现行考试记录中的已排占比
               </h3>
               <div className="flex flex-col items-center">
                 {kpiLoading ? (
@@ -352,7 +355,10 @@ export default function DashboardView() {
                     const scheduled = kpi?.value || 0;
                     const pending = pendingKpi?.value || 0;
                     const total = scheduled + pending;
-                    const percentage = total > 0 ? Math.round(scheduled / total * 100) : 0;
+                    if (kpiError || total === 0) {
+                      return <p className="text-sm">{kpiError ? '无法获取排考数据' : '暂无考试记录'}</p>;
+                    }
+                    const percentage = Math.round(scheduled / total * 100);
                     const radius = 70;
                     const circumference = 2 * Math.PI * radius;
                     const progress = (percentage / 100) * circumference;
@@ -392,54 +398,23 @@ export default function DashboardView() {
               <h3 className="font-display text-sm font-medium text-[#8C959F] dark:text-[#8B949E] mb-4 text-center">
                 冲突检测状态
               </h3>
-              {kpiLoading ? (
-                <div className="animate-pulse space-y-3">
-                  <div className="h-4 bg-gray-200 dark:bg-gray-700 rounded w-20 mx-auto"></div>
-                  <div className="h-3 bg-gray-200 dark:bg-gray-700 rounded w-full"></div>
-                  <div className="h-3 bg-gray-200 dark:bg-gray-700 rounded w-full"></div>
-                </div>
-              ) : (
-                (() => {
-                  const conflictKpi = kpiData.find(p => p.label === '排考冲突告警');
-                  const conflictCount = conflictKpi?.value || 0;
-                  
-                  return (
-                    <div className="flex flex-col items-center gap-3">
-                      <div className="flex items-center gap-2">
-                        <AlertTriangle size={20} className={conflictCount > 0 ? "text-[#C27A63]" : "text-[#6B9B8A]"} />
-                        <span className={`font-display text-2xl font-semibold ${conflictCount > 0 ? "text-[#C27A63]" : "text-[#6B9B8A]"}`}>
-                          {conflictCount}
-                        </span>
-                        <span className="text-sm text-[#8C959F] dark:text-[#8B949E]">项冲突</span>
-                      </div>
-                      {conflictCount > 0 ? (
-                        <div className="w-full space-y-2">
-                          <div className="flex items-center gap-2 text-xs text-[#8C959F] dark:text-[#8B949E]">
-                            <span className="w-2 h-2 rounded-full bg-[#C27A63]"></span>
-                            教室冲突: {Math.ceil(conflictCount * 0.67)}项
-                        </div>
-                          <div className="flex items-center gap-2 text-xs text-[#8C959F] dark:text-[#8B949E]">
-                            <span className="w-2 h-2 rounded-full bg-[#C5AC74]"></span>
-                            教师冲突: {Math.floor(conflictCount * 0.33)}项
-                        </div>
-                        </div>
-                      ) : (
-                        <div className="flex items-center gap-1.5 text-xs text-[#6B9B8A]">
-                          <CheckCircle2 size={14} />
-                          暂无冲突
-                        </div>
-                      )}
-                    </div>
-                  );
-                })()
-              )}
+              <div className="space-y-3 text-sm">
+                {validationStatus === 'passed'
+                  ? <p className="text-center font-medium text-emerald-700 dark:text-emerald-300">现行版本已通过独立校验</p>
+                  : <p className="flex items-center justify-center gap-2 font-medium text-amber-700 dark:text-amber-300">
+                      <AlertTriangle size={18} /> 未校验
+                    </p>}
+                <p>请到排考结果页选择具体版本，查看该版本的校验报告。</p>
+                <p>正式考表由管理员在版本详情中发布或回滚。</p>
+              </div>
             </div>
           </div>
         </div>
 
         {/* Quick Actions */}
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3 md:gap-4">
-          {quickActions.map((action, index) => {
+        <div className={`grid grid-cols-2 md:grid-cols-3 gap-3 md:gap-4 ${canWrite ? 'lg:grid-cols-5' : 'lg:grid-cols-4'}`}>
+          {quickActions.filter(action => (canWrite || action.path !== '/scheduler') &&
+            (isAdmin || action.path !== '/adjustments')).map((action, index) => {
             const Icon = action.icon;
             return (
               <button

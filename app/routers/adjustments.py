@@ -1,351 +1,282 @@
-"""
-考试排考系统 - 手动微调与调剂路由
+"""两套路由共用版本化调剂，任何操作都必须指明当前修订号。"""
 
-提供排考结果的手动微调和教师调剂功能:
-
-手动微调:
-- 调整考试时段
-- 更换教室
-- 更换监考教师
-- 重新分配流动监考
-
-教师场次调剂:
-- 教师交换
-- 单场转移
-- 批量转交
-- 撤销最近一次操作
-"""
-
-from typing import Optional
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
-from sqlalchemy import select, func
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StrictBool, StringConstraints
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.models import Exam, ExamTeacher, Teacher, TimeSlot
 from app.models.exam import ExamStatus
-from app.services.adjustment_service import (
-    can_undo,
-    change_classroom,
-    change_teacher,
-    move_exam_time,
-    redo_patrol_teachers,
-    undo_last_action,
-)
-from app.services.teacher_transfer import (
-    batch_transfer,
-    single_transfer,
-    swap_teachers,
-    undo_last_transfer,
-)
+from app.models.exam_teacher import ExamTeacherRole
+from app.services import adjustment_service, teacher_transfer
+from app.services.versioning import revise_current, undo_current
 
 router = APIRouter()
+Database = Annotated[AsyncSession, Depends(get_db)]
+Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+Role = Literal["fixed", "patrol"]
 
 
-# ============================================================
-# 请求模型 - 手动微调
-# ============================================================
+class ChangeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    expected_revision: int = Field(ge=0)
+    reason: Reason
 
 
-class MoveExamTimeRequest(BaseModel):
-    """调整考试时段请求"""
-    exam_id: int = Field(..., description="考试ID")
-    new_time_slot_id: int = Field(..., description="新时段ID")
-    reason: str = Field(..., min_length=1, max_length=255, description="调整原因")
+class MoveExamTimeRequest(ChangeRequest):
+    exam_id: PositiveInt
+    new_time_slot_id: PositiveInt
 
 
-class ChangeClassroomRequest(BaseModel):
-    """更换教室请求"""
-    exam_id: int = Field(..., description="考试ID")
-    old_classroom_id: int = Field(..., description="原教室ID")
-    new_classroom_id: int = Field(..., description="新教室ID")
-    reason: str = Field(..., min_length=1, max_length=255, description="调整原因")
+class ChangeClassroomRequest(ChangeRequest):
+    exam_id: PositiveInt
+    old_classroom_id: PositiveInt
+    new_classroom_id: PositiveInt
 
 
-class ChangeTeacherRequest(BaseModel):
-    """更换监考教师请求"""
-    exam_id: int = Field(..., description="考试ID")
-    old_teacher_id: int = Field(..., description="原教师ID")
-    new_teacher_id: int = Field(..., description="新教师ID")
-    role: str = Field("fixed", description="角色: fixed/patrol")
-    reason: str = Field(..., min_length=1, max_length=255, description="调整原因")
+class LockRequest(ChangeRequest):
+    exam_id: PositiveInt
+    is_locked: StrictBool
 
 
-class RedoPatrolRequest(BaseModel):
-    """重新分配流动监考请求"""
-    time_slot_id: int = Field(..., description="时段ID")
-    reason: str = Field(..., min_length=1, max_length=255, description="调整原因")
+class ChangeTeacherRequest(ChangeRequest):
+    exam_id: PositiveInt
+    old_teacher_id: PositiveInt
+    new_teacher_id: PositiveInt
+    role: Role = "fixed"
 
 
-# ============================================================
-# 请求模型 - 教师调剂
-# ============================================================
+class RedoPatrolRequest(ChangeRequest):
+    time_slot_id: PositiveInt
 
 
-class TeacherSwapRequest(BaseModel):
-    """教师交换请求"""
-    teacher_a_id: int = Field(..., description="教师A ID")
-    teacher_b_id: int = Field(..., description="教师B ID")
-    exam_a_id: int = Field(..., description="考试A ID")
-    exam_b_id: int = Field(..., description="考试B ID")
-    reason: str = Field(..., min_length=1, max_length=255, description="交换原因")
+class TeacherSwapRequest(ChangeRequest):
+    teacher_a_id: PositiveInt
+    teacher_b_id: PositiveInt
+    exam_a_id: PositiveInt
+    exam_b_id: PositiveInt
 
 
-class TeacherTransferRequest(BaseModel):
-    """单场转移请求"""
-    from_teacher_id: int = Field(..., description="转出教师ID")
-    to_teacher_id: int = Field(..., description="接收教师ID")
-    exam_id: int = Field(..., description="考试ID")
-    role: str = Field("fixed", description="角色")
-    reason: str = Field(..., min_length=1, max_length=255, description="转移原因")
+class TeacherTransferRequest(ChangeRequest):
+    from_teacher_id: PositiveInt
+    to_teacher_id: PositiveInt
+    exam_id: PositiveInt
+    role: Role | None = None
 
 
-class TeacherBatchTransferRequest(BaseModel):
-    """批量转交请求"""
-    from_teacher_id: int = Field(..., description="转出教师ID")
-    to_teacher_id: int = Field(..., description="接收教师ID")
-    reason: str = Field(..., min_length=1, max_length=255, description="转交原因")
+class TeacherBatchTransferRequest(ChangeRequest):
+    from_teacher_id: PositiveInt
+    to_teacher_id: PositiveInt
+    exam_ids: list[PositiveInt] | None = Field(None, min_length=1)
 
 
-# ============================================================
-# 手动微调端点
-# ============================================================
+class UndoRequest(ChangeRequest):
+    reason: Reason = "撤销最近调整"
+    operation_id: PositiveInt | None = None
 
 
-@router.post("/move-exam-time", response_model=dict)
-async def move_exam_time_endpoint(
-    req: MoveExamTimeRequest,
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    """调整考试时段"""
-    result = await move_exam_time(
-        db=db,
-        exam_id=req.exam_id,
-        new_time_slot_id=req.new_time_slot_id,
-        reason=req.reason,
+async def submit(db, request, kind, edit, **resources):
+    """仅编辑候选快照，由版本服务统一加锁、校验、投影、记录操作及提交。"""
+    args = request.model_dump(exclude={"expected_revision", "reason"})
+    details = {"warnings": []}
+
+    def mutate(snapshot):
+        details.update(edit(snapshot, **args, **resources))
+
+    version = await revise_current(
+        db,
+        expected_revision=request.expected_revision,
+        kind=f"adjust:{kind}",
+        reason=request.reason,
+        mutate=mutate,
     )
-    await db.commit()
-    return {"code": 0, "message": "调整成功", "data": result}
+    message = "调整已生效"
+    return {
+        "code": 0,
+        "message": message,
+        "data": {
+            "success": True,
+            "message": message,
+            "operation_id": version["version_id"],
+            **details,
+            **version,
+        },
+    }
 
 
-@router.post("/change-classroom", response_model=dict)
-async def change_classroom_endpoint(
-    req: ChangeClassroomRequest,
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    """更换教室"""
-    result = await change_classroom(
-        db=db,
-        exam_id=req.exam_id,
-        old_classroom_id=req.old_classroom_id,
-        new_classroom_id=req.new_classroom_id,
-        reason=req.reason,
+@router.post("/set-lock")
+async def set_lock(req: LockRequest, db: Database):
+    """锁定或解锁指定考试，保持其它明细不变。"""
+
+    def change(snapshot, *, exam_id, is_locked):
+        exam = teacher_transfer.find_exam(snapshot, exam_id)
+        if exam.get("is_locked", False) == is_locked:
+            raise HTTPException(409, "考试锁定状态未改变")
+        exam["is_locked"] = is_locked
+        return {"exam_id": exam_id, "is_locked": is_locked}
+
+    return await submit(db, req, "lock", change)
+
+
+@router.post("/move-exam-time")
+async def move_exam_time_endpoint(req: MoveExamTimeRequest, db: Database):
+    """移动考试并维护受影响的巡考名单。"""
+    slot = await adjustment_service.dated_slot(db, req.new_time_slot_id)
+    return await submit(
+        db,
+        req,
+        "move_exam_time",
+        adjustment_service.move_exam_time,
+        slot=slot,
+        pool=await teacher_transfer.teacher_pool(db),
     )
-    await db.commit()
-    return {"code": 0, "message": "更换成功", "data": result}
 
 
-@router.post("/change-teacher", response_model=dict)
-async def change_teacher_endpoint(
-    req: ChangeTeacherRequest,
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    """更换监考教师"""
-    result = await change_teacher(
-        db=db,
-        exam_id=req.exam_id,
-        old_teacher_id=req.old_teacher_id,
-        new_teacher_id=req.new_teacher_id,
-        reason=req.reason,
-        role=req.role,
+@router.post("/change-classroom")
+async def change_classroom_endpoint(req: ChangeClassroomRequest, db: Database):
+    """更换教室并同步原教室的固定监考。"""
+    room = await adjustment_service.target_classroom(db, req.new_classroom_id)
+    return await submit(db, req, "change_classroom", adjustment_service.change_classroom, room=room)
+
+
+@router.post("/change-teacher")
+async def change_teacher_endpoint(req: ChangeTeacherRequest, db: Database):
+    """更换一项监考职责，巡考按整个半天交接。"""
+    transfer = TeacherTransferRequest(
+        **req.model_dump(exclude={"old_teacher_id", "new_teacher_id"}),
+        from_teacher_id=req.old_teacher_id,
+        to_teacher_id=req.new_teacher_id,
     )
-    await db.commit()
-    return {"code": 0, "message": "更换成功", "data": result}
-
-
-@router.post("/redo-patrol", response_model=dict)
-async def redo_patrol_endpoint(
-    req: RedoPatrolRequest,
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    """重新分配流动监考"""
-    result = await redo_patrol_teachers(
-        db=db,
-        time_slot_id=req.time_slot_id,
-        reason=req.reason,
+    return await submit(
+        db,
+        transfer,
+        "change_teacher",
+        teacher_transfer.transfer_teacher,
+        pool=await teacher_transfer.teacher_pool(db),
     )
-    await db.commit()
-    return {"code": 0, "message": "操作成功", "data": result}
 
 
-# ============================================================
-# 教师调剂端点
-# ============================================================
-
-
-@router.post("/teacher-swap", response_model=dict)
-async def teacher_swap_endpoint(
-    req: TeacherSwapRequest,
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    """教师交换"""
-    result = await swap_teachers(
-        db=db,
-        teacher_a_id=req.teacher_a_id,
-        teacher_b_id=req.teacher_b_id,
-        exam_a_id=req.exam_a_id,
-        exam_b_id=req.exam_b_id,
-        reason=req.reason,
+@router.post("/redo-patrol")
+async def redo_patrol_endpoint(req: RedoPatrolRequest, db: Database):
+    """在场次与天数上限内重新选派本半天的巡考人员。"""
+    return await submit(
+        db,
+        req,
+        "redo_patrol",
+        adjustment_service.redo_patrol,
+        pool=await teacher_transfer.teacher_pool(db),
     )
-    await db.commit()
-    return {"code": 0, "message": "交换成功", "data": result}
 
 
-@router.post("/teacher-transfer", response_model=dict)
-async def teacher_transfer_endpoint(
-    req: TeacherTransferRequest,
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    """单场转移"""
-    result = await single_transfer(
-        db=db,
-        from_teacher_id=req.from_teacher_id,
-        to_teacher_id=req.to_teacher_id,
-        exam_id=req.exam_id,
-        role=req.role,
-        reason=req.reason,
+@router.post("/teacher-swap")
+async def teacher_swap_endpoint(req: TeacherSwapRequest, db: Database):
+    """交换教师的固定或巡考职责。"""
+    return await submit(
+        db,
+        req,
+        "teacher_swap",
+        teacher_transfer.swap_teachers,
+        pool=await teacher_transfer.teacher_pool(db),
     )
-    await db.commit()
-    return {"code": 0, "message": "转移成功", "data": result}
 
 
-@router.post("/teacher-batch-transfer", response_model=dict)
-async def teacher_batch_transfer_endpoint(
-    req: TeacherBatchTransferRequest,
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    """批量转交"""
-    result = await batch_transfer(
-        db=db,
-        from_teacher_id=req.from_teacher_id,
-        to_teacher_id=req.to_teacher_id,
-        reason=req.reason,
+@router.post("/teacher-transfer")
+async def teacher_transfer_endpoint(req: TeacherTransferRequest, db: Database):
+    """转交固定监考或同一半天的巡考职责。"""
+    return await submit(
+        db,
+        req,
+        "teacher_transfer",
+        teacher_transfer.transfer_teacher,
+        pool=await teacher_transfer.teacher_pool(db),
     )
-    await db.commit()
-    return {"code": 0, "message": "批量转交成功", "data": result}
 
 
-# ============================================================
-# 撤销操作
-# ============================================================
+@router.post("/teacher-batch-transfer")
+async def teacher_batch_transfer_endpoint(req: TeacherBatchTransferRequest, db: Database):
+    """按指定考试转交，省略考试列表时转交全部岗位。"""
+    if req.exam_ids and len(set(req.exam_ids)) != len(req.exam_ids):
+        raise HTTPException(422, "批量调剂考试编号不能重复")
+    return await submit(
+        db,
+        req,
+        "teacher_batch_transfer",
+        teacher_transfer.batch_transfer,
+        pool=await teacher_transfer.teacher_pool(db),
+    )
 
 
-@router.post("/undo-last", response_model=dict)
-async def undo_last_endpoint(
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    """撤销最近一次操作"""
-    # 先尝试撤销微调
-    if can_undo():
-        result = await undo_last_action(db)
-        await db.commit()
-        return {"code": 0, "message": "已撤销最近一次微调", "data": result}
-
-    # 再尝试撤销调剂
-    result = await undo_last_transfer(db)
-    await db.commit()
-    return {"code": 0, "message": "已撤销最近一次调剂", "data": result}
+@router.post("/undo-last")
+async def undo_last_endpoint(req: UndoRequest, db: Database):
+    """撤销当前版本对应的最近一次调整，不跨版本或考试批次。"""
+    version = await undo_current(db, **req.model_dump())
+    return {
+        "code": 0,
+        "message": "已撤销",
+        "data": {"message": "已撤销", "success": True, **version},
+    }
 
 
-# ============================================================
-# 查询端点
-# ============================================================
-
-
-@router.get("/available-teachers", response_model=dict)
+@router.get("/available-teachers")
 async def get_available_teachers(
-    db: AsyncSession = Depends(get_db),
-    time_slot_id: int = Query(..., description="时段ID"),
-    exclude_teacher_id: int | None = Query(None, description="排除的教师ID（如当前监考）"),
-) -> dict:
-    """获取可用教师列表（用于换教师对话框）
-
-    返回所有教师及其在指定时段的安排状态：
-    - has_conflict: 是否时段冲突（该时段已有监考任务）
-    - current_slots: 当前总场次
-    - max_slots: 最大可安排场次
-    """
-    # 查询指定时段
-    time_slot = await db.get(TimeSlot, time_slot_id)
-    if not time_slot:
-        raise HTTPException(status_code=404, detail=f"未找到时段: {time_slot_id}")
-
-    # 查询该时段已有监考任务的教师ID列表
-    conflict_result = await db.execute(
-        select(ExamTeacher.teacher_id).join(
-            Exam, ExamTeacher.exam_id == Exam.id
-        ).where(
-            Exam.time_slot_id == time_slot_id,
+    db: Database,
+    time_slot_id: int = Query(gt=0),
+    exclude_teacher_id: int | None = Query(None, gt=0),
+    role: Role = "fixed",
+):
+    """显示按实际日期和上下午核对的冲突，以及现行考表的去重负荷。"""
+    slot = await adjustment_service.dated_slot(db, time_slot_id)
+    codes = ("T1", "T2") if slot.slot_code in ("T1", "T2") else ("T3", "T4")
+    assignments = await db.execute(
+        select(ExamTeacher.teacher_id, ExamTeacher.role, Exam.time_slot_id)
+        .join(Exam, Exam.id == ExamTeacher.exam_id)
+        .join(TimeSlot, TimeSlot.id == Exam.time_slot_id)
+        .where(
             Exam.status == ExamStatus.SCHEDULED,
+            TimeSlot.exam_date == slot.exam_date,
+            TimeSlot.period_id == slot.period_id,
+            TimeSlot.slot_code.in_(codes),
         )
     )
-    conflict_teacher_ids = set(conflict_result.scalars().all())
-
-    # 如果排除教师，从冲突列表中移除
-    if exclude_teacher_id:
-        conflict_teacher_ids.discard(exclude_teacher_id)
-
-    # 查询所有教师及其当前场次
-    # 教师当前场次从 exam_teachers 表统计
-    current_slots_result = await db.execute(
+    conflicts = {
+        tid
+        for tid, assigned_role, sid in assignments
+        if role == "patrol" or assigned_role == ExamTeacherRole.PATROL or sid == time_slot_id
+    }
+    rows = await db.execute(
         select(
-            ExamTeacher.teacher_id,
-            func.count(ExamTeacher.id).label("current_slots")
-        ).join(
-            Exam, ExamTeacher.exam_id == Exam.id
-        ).where(
-            Exam.status == ExamStatus.SCHEDULED
-        ).group_by(ExamTeacher.teacher_id)
+            Teacher.id, Teacher.name, Teacher.teacher_type, Teacher.current_slots, Teacher.max_slots
+        )
+        .where(Teacher.is_active)
+        .order_by(Teacher.name)
     )
-    teacher_slots_map = {row.teacher_id: row.current_slots for row in current_slots_result}
-
-    # 查询所有活跃教师
-    teachers_result = await db.execute(
-        select(Teacher).where(Teacher.is_active == True).order_by(Teacher.name)
-    )
-    teachers = teachers_result.scalars().all()
-
-    # 构建返回数据
-    teachers_data = []
-    for teacher in teachers:
-        current_slots = teacher_slots_map.get(teacher.id, 0)
-        max_slots = teacher.max_slots or 2  # 默认最大2场
-        has_conflict = teacher.id in conflict_teacher_ids
-
-        teachers_data.append({
-            "id": teacher.id,
-            "name": teacher.name,
-            "teacher_type": teacher.teacher_type.value if teacher.teacher_type else "unknown",
-            "current_slots": current_slots,
-            "max_slots": max_slots,
-            "has_conflict": has_conflict,
-        })
-
-    date_label = time_slot.exam_date.strftime("%m-%d") if time_slot.exam_date else None
+    teachers = [
+        {
+            "id": t.id,
+            "name": t.name,
+            "teacher_type": t.teacher_type.value,
+            "current_slots": t.current_slots,
+            "max_slots": t.max_slots,
+            "has_conflict": t.id in conflicts,
+        }
+        for t in rows
+        if t.id != exclude_teacher_id
+    ]
     return {
         "code": 0,
         "message": "success",
         "data": {
-            "teachers": teachers_data,
+            "teachers": teachers,
             "time_slot": {
                 "id": time_slot_id,
-                "day_name": DAY_NAMES.get(time_slot.day_of_week, ""),
-                "slot_code": time_slot.slot_code,
-                "time_range": f"{time_slot.start_time}-{time_slot.end_time}",
-                "exam_date": time_slot.exam_date.isoformat() if time_slot.exam_date else None,
-                "date_label": date_label,
-            }
-        }
+                "day_name": "周" + "一二三四五六日"[slot.exam_date.weekday()],
+                "slot_code": slot.slot_code,
+                "time_range": f"{slot.start_time}-{slot.end_time}",
+                "exam_date": slot.exam_date.isoformat(),
+                "date_label": slot.exam_date.strftime("%m-%d"),
+            },
+        },
     }

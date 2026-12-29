@@ -1,319 +1,149 @@
-# 考试排考系统 — 操作手册
+# 排考系统部署与日常操作
 
-> 本手册面向部署人员和最终用户，涵盖环境搭建、日常操作、常见问题排查。
+本手册面向使用 Docker Compose 的部署人员和教务人员。本机开发、备份演练与测试见[开发与运维手册](docs/操作手册.md)，旧库接管规则见[数据库迁移指南](docs/migrations.md)。
 
----
+**如果已有排考数据，请先暂停写入、备份整个 PostgreSQL 业务库并验证恢复，再运行 `--check`。** 应用中的 SQL 导出只含部分排考记录，无法恢复完整数据库。
 
-## 目录
+## 一、准备环境
 
-1. [环境要求](#一环境要求)
-2. [首次部署](#二首次部署)
-3. [日常启停](#三日常启停)
-4. [基础数据维护](#四基础数据维护)
-5. [排考完整流程](#五排考完整流程)
-6. [结果查看与导出](#六结果查看与导出)
-7. [手动微调](#七手动微调)
-8. [常见问题 FAQ](#八常见问题-faq)
-
----
-
-## 一、环境要求
-
-| 组件 | 版本 | 说明 |
-|------|------|------|
-| Docker Desktop | ≥ 4.20 | Windows 需开启 WSL2 后端 |
-| Docker Compose | ≥ 2.20 | 通常随 Docker Desktop 安装 |
-| Git | 任意 | 用于克隆/更新代码 |
-| 浏览器 | Chrome/Edge/Firefox 最新版 | 前端为 Vanilla JS，无框架依赖 |
-
-**端口占用检查**：
-- 确保本机 **80 端口** 未被占用（Nginx 使用）
-- 确保本机 **5432 端口** 未被其他 PostgreSQL 占用（若被占用，docker-compose 内部映射不会冲突，但宿主机 psql 直连会走本地实例）
-
----
-
-## 二、首次部署
-
-### 2.1 进入项目目录
+使用 Docker 和 Docker Compose v2，以下命令在项目根目录执行。该目录应包含 `docker-compose.yml`、`scripts/init_db.py` 和 `.env.example`。上游为 [XYTriste/Entropia](https://github.com/XYTriste/Entropia)，主分支为 `master`。升级前请记录现有提交、工作区修改和数据库卷。
 
 ```powershell
-cd D:\Code\best_exam_scheduler\exam-scheduler
+git rev-parse --show-toplevel
+git status --short --branch
+git rev-parse HEAD
+docker compose version
 ```
 
-### 2.2 启动服务
+1. **仅首次配置**时复制模板。保留原有的 `.env`，不要把它提交到仓库。
+
+   ```powershell
+   if (-not (Test-Path -LiteralPath .env)) { Copy-Item -LiteralPath .env.example -Destination .env }
+   ```
+
+2. 在 `.env` 中设置 `POSTGRES_USER`、`POSTGRES_PASSWORD`、`POSTGRES_DB` 和独立的 `SCHEDULER_SECRET_KEY`。按[账号指南](docs/access-control.md)配置个人账号，未配置时仅开放健康检查、说明和静态外壳。已有数据库须使用实际凭据。修改模板里的密码不会修改已有数据库用户的密码。
+3. 默认配置在宿主机使用 `SCHEDULER_DATABASE_HOST=127.0.0.1`、`SCHEDULER_DATABASE_PORT=5432`。Compose 在 API 容器内将主机和端口设为 `db:5432`，优先使用上述三个 `POSTGRES_*` 字段。旧连接 URL 的兼容方式见[开发与运维手册](docs/操作手册.md)。
+4. 检查宿主机端口 80、8000、5432 是否空闲。冲突时只调整对应映射的宿主机端口，并更新访问地址。请限制网络访问，避免将数据库或管理接口直接暴露到公网。
+
+## 二、首次部署与旧库升级
+
+### 2.1 先确认数据来源
+
+- **首次部署**时确认没有复用业务卷。当前 Compose 使用固定卷名 `exam-scheduler-postgres-data`。即使刚克隆代码，也可能连接已有数据库。
+- **升级已有系统**时，先停业务写入。先核对在途任务，待完成或明确取消后，在原部署目录执行 `docker compose stop nginx api`。若已有 worker 服务，再执行 `docker compose stop worker`。确认没有其他写入程序。保留正在运行的数据库，完成[备份和独立恢复演练](docs/操作手册.md)后再更新代码、构建新镜像。先对恢复副本验证升级，再对原库重复已验证的步骤。
+- 所有命令逐条执行。任何命令报错或目标库与预期不符时，停止后续步骤。不要删除数据卷、重置时段或手工改迁移版本。
+
+### 2.2 只读检查目标库
+
+以下命令用于 Compose 自带的 PostgreSQL。外部数据库或独立恢复副本可按[本机操作步骤](docs/操作手册.md)指定目标，避免误连 Compose 的 `db`。
 
 ```powershell
-docker-compose up -d
+docker compose config --quiet
+docker compose build api worker nginx
+docker compose up -d --wait db
+docker compose run --rm --no-deps api python scripts/init_db.py --check
 ```
 
-首次启动会执行：
-1. 拉取 `postgres:15-alpine`、`nginx:alpine`、构建 FastAPI 镜像
-2. 创建数据库表（`Base.metadata.create_all`）
-3. 运行 `init_db.py` 初始化标准时段（周一到周五 4 场/天，共 20 个时段）
+检查结果决定下一步。`--check` 不写入数据。
 
-### 2.3 验证启动
+| 检查结果 | 处理方式 |
+| --- | --- |
+| 确认是新空库 | 执行 2.3 的初始化命令 |
+| 显示已有 Alembic 版本 | 核对修订号、备份和副本演练结果后执行 2.3 |
+| 提示无版本旧库，结构匹配某修订 | 先按[无版本旧库接管说明](docs/migrations.md)核对结构，再给初始化命令加上提示的 `--adopt` 和对应修订号。完成后直接执行 2.3 的核验命令 |
+| 未知结构、检查失败，或预期有数据却显示空库 | 暂停操作，核对连接、库名、卷、数据库结构与历史版本 |
+
+### 2.3 初始化或升级并核验
+
+API 启动时不会自动建表。对已经确认的空库或有迁移版本的库，执行一次初始化脚本。
 
 ```powershell
-# 查看容器状态
-docker-compose ps
-
-# 应看到 3 个容器均为 Up (healthy)
-# - exam-scheduler-api
-# - exam-scheduler-db
-# - exam-scheduler-nginx
+docker compose run --rm --no-deps api python scripts/init_db.py
 ```
 
-浏览器访问：
-- **前端页面**：`http://localhost`
-- **API 文档（Swagger）**：`http://localhost/api/docs`
-- **健康检查**：`http://localhost/api/health`
+脚本在同一事务内执行 Alembic 升级，并补齐周一至周五每天 T1–T4 共 20 条模板。原有模板时间和带日期的考试时段会保留。缺失模板时可在核对和备份后顺序重跑，避免并发初始化。
 
-### 2.4 初始化标准时段（如需要）
-
-如果数据库中的时段被误删或需要重置：
+核验数据库版本和模型差异。
 
 ```powershell
-# 方法1：通过前端导入页面 → 重置标准时段
-# 方法2：直接调用 API
-Invoke-RestMethod -Uri "http://localhost/api/import-export/init-time-slots" -Method POST
+docker compose run --rm --no-deps api python -m alembic current
+docker compose run --rm --no-deps api python -m alembic check
 ```
 
-### 2.5 导入基础数据（推荐顺序）
+确认版本到达迁移头且模型检查没有待处理差异。升级已有库还应核对课程、考场、班级人数、教师场次、时段日期和历史版本。若发现业务差异，请保持停写，在独立库恢复备份并核对后再切换。
 
-1. **专业**（Majors）
-2. **班级**（Classes）
-3. **学生**（Students）
-4. **教师**（Teachers）
-5. **教室**（Classrooms）
-6. **课程**（Courses）
-7. **课程-班级关联**（CourseClasses）
-
-支持两种方式：
-- **Excel 模板导入**：前端 "导入导出" 页面 → 下载模板 → 填写后上传
-- **单条增删改查**：各基础数据页面的表单
-
----
-
-## 三、日常启停
+### 2.4 启动与验收
 
 ```powershell
-# 启动
-docker-compose up -d
-
-# 停止
-docker-compose down
-
-# 查看日志（实时）
-docker-compose logs -f api
-
-# 重启 API（代码热更新通常自动生效，无需手动重启）
-docker-compose restart api
+docker compose up -d api worker nginx
+docker compose ps
+Invoke-RestMethod -Uri 'http://localhost/api/health'
+Start-Process 'http://localhost/api/time-slots/'
 ```
 
-> **热更新说明**：`app/` 和 `app/static/` 已挂载为 Docker Volume，修改本地文件后 API 会自动重载（Uvicorn `--reload`）。
+等待 API 就绪后再发送请求。健康检查应返回 `status=ok`。时段接口会提示输入个人账号和访问码，响应中过滤 `exam_date` 为空的模板应有 20 项。升级旧库时已有日期时段另计。另查 `docker compose logs --tail 100 worker`，确认[排考后台进程](docs/background-jobs.md)已启动。完成核验后再开放业务访问。
 
----
+| 入口 | 默认地址 |
+| --- | --- |
+| Nginx 默认 React 首页 | [http://localhost/](http://localhost/) |
+| 保留的旧版入口 | [原生 JS 页面](http://localhost/static/index.html) |
+| Swagger API 文档 | [http://localhost/docs](http://localhost/docs) |
+| 直接访问 FastAPI 文档 | [http://localhost:8000/docs](http://localhost:8000/docs) |
+
+Compose 由 Nginx 提供 React 构建产物，更新前端代码后要重新构建并更新 nginx 容器。单独运行 Vite 开发服务见[开发与运维手册](docs/操作手册.md)。
+
+## 三、日常启停与测试
+
+普通停止和启动保留数据库卷。
+
+```powershell
+docker compose stop
+docker compose start
+docker compose ps
+docker compose logs --tail 100 api worker
+```
+
+依赖或配置改变后按第二节重新构建、核验并启动。请勿用清理数据卷的命令排查启动故障。
+
+在安装 Docker 和 Make 的环境执行 `make test`，可独立构建测试镜像并在断网容器中运行测试，无需启动业务库。`make test-cov` 输出覆盖率。没有 Make 时可按[本机或 Docker 测试步骤](docs/操作手册.md)执行。
 
 ## 四、基础数据维护
 
-### 4.1 页面入口
+首次录入可按专业、班级、学生、教师、教室、课程、课程班级关联的顺序进行。学生和课程班级关联需要已有班级，课程班级关联还需要已有课程。
 
-前端导航栏 → "基础数据" → 选择子标签：
-- 教师管理
-- 教室管理
-- 课程管理
-- 班级管理
-- 学生管理
-- 专业管理
-- 时段管理
+- “基础数据”按页签加载当前页，使用搜索可在该类全部记录中查找。React 新增课程时可搜索多个班级并跨页选择。删除前请核对已选总数。
+- 批量导入时先下载模板、替换示例行并预检。全量模板需要七张非空表。核对有效行和警告后确认整批写入。若报告有错，先按工作表和单元格修订并重新预检。网络中断时先核对资料及审计再重试。见[导入说明](docs/data-io.md)。
+- 批量删除前核实选中范围和关联的考试、教师与班级。保留必要备份。
 
-### 4.2 Excel 批量导入
+## 五、排考流程
 
-1. 进入 "导入导出" 页面
-2. 选择导入类型（教师/教室/课程/班级/学生/课程班级关联/时段）
-3. 点击 "下载模板"
-4. 按模板说明填写（必填项标 `*`）
-5. 上传文件，系统会返回成功/失败报告
-
-### 4.3 批量删除
-
-1. 在表格左侧勾选需要删除的行
-2. 点击表头 "全选" 可批量勾选当前页
-3. 点击 "批量删除" 按钮
-
----
-
-## 五、排考完整流程
-
-### Step 1：确认基础数据完整
-
-- 课程列表中，公共课必须填写 **"分配日期"** 和 **"分配时段"**
-- 需要 AB 卷的课程，勾选 **"需要AB卷"**
-- 教室容量总和应 ≥ 最大考试人数（系统会自动拆分班级到多个教室）
-- 教师数量应 ≥ 考场数 × 2（固定监考） + 时段数 × 3（流动监考）
-
-### Step 2：进入自动排考页面
-
-前端 → "自动排考"
-
-### Step 3：配置考试日期并生成时段
-
-- **考试起始日期**：选择考试周的第一个周一（如 2026-06-02）
-- **考试周数**：选择 1-4 周
-- 点击 **"生成考试时段"** 按钮
-  - 系统会根据起始日期和周数生成具体的考试时段（如 2 周 = 40 个时段）
-  - 这些时段将带有具体的考试日期
-
-### Step 4：选择课程与策略
-
-| 策略 | 说明 |
-|------|------|
-| `full`（全部） | 公共课 + 专业课一起排 |
-| `public_only` | 仅排公共课 |
-| `major_only` | 仅排专业课 |
-
-- 勾选需要排考的课程（留空则排全部）
-- 配置其他参数（监考人数、最大天数等）
-- 点击 "开始自动排考"
-
-### Step 4：等待排考完成
-
-- 进度条实时更新
-- 可随时点击 "停止排考" 取消（仅停止前端轮询，后端同步任务会继续执行完毕）
-
-### Step 5：查看结果摘要
-
-排考完成后，页面会显示：
-- 求解耗时
-- 排考版本号
-- 安排考试数
-- 冲突/违规列表（如有）
-
-### Step 6：应用排考结果
-
-点击 **"应用此排考结果"** 按钮：
-- 将当前版本标记为 **已发布**
-- 自动归档上一个已发布版本
-- 将排考数据写入 `exams` / `exam_classrooms` / `exam_teachers` / `patrol_teachers` 表
-
-> ⚠️ **必须先点击"应用"，否则排考结果页面和导出 Excel 将为空。**
-
----
+1. **核对输入**。确认课程关联班级和人数、公共课指定日期与时段、AB 卷设置、启用的教室容量和可用监考教师。
+2. **检查考试日期**。在“自动排考”页选择考试周的第一个周一和 1–4 周的范围。首次生成时，每周产生 20 条带日期的时段。相同日历复用原时段，已有日期与请求不一致时会拒绝覆盖。补齐模板请按第二节操作。
+3. **选择排考范围**。`full` 包含公共课和专业课，`public_only` 仅公共课，`major_only` 仅专业课。选择课程和监考参数后提交任务。刷新可恢复最近的任务进度。点击“取消排考”后核对返回状态。网络异常时先核对任务，必要时重试原请求。参见[状态与恢复流程](docs/background-jobs.md)。
+4. **审阅草稿**。核对版本号、排考范围、漏排课程、冲突、教师负荷和考试日期。查看[独立校验报告](docs/scheduling-logic.md)，依据对象编号、实际值和要求值排查错误。旧版和内容已变化的草稿会显示未校验。
+5. **核对并发布**。管理员可在核对完整草稿的批次、修订号、日期和确认范围后明确发布，填写操作理由。局部预览和未核实旧版本不能发布。切换、回滚和另建批次的步骤见[版本与撤销指南](docs/versioning.md)。
 
 ## 六、结果查看与导出
 
-### 6.1 排考结果页面
+在“排考结果”页切换现行考表或目标版本，按总览、教师、教室、班级、课程核对安排。管理员和导出员可导出现行、草稿、已发布和归档考表。分发前确认版本编号及状态。草稿只供审核。
 
-前端 → "排考结果" → 切换子视图：
+Excel 包括排考总览、教师监考、班级通知、考场签到、流动监考巡查和教师监考场次统计。统计表按实际日期分列，固定岗按节计，巡考同半天虽可覆盖多节但只计一次。
 
-| 视图 | 内容 |
-|------|------|
-| 总览矩阵 | 日期 × 时段 二维表格，直观显示每场考试 |
-| 教师监考 | 每位教师的监考安排时间轴 |
-| 教室矩阵 | 每个教室的占用情况 |
-| 班级视图 | 每个班级的考试安排 |
-| 课程视图 | 每门课程的考场分配、AB卷情况 |
-
-### 6.2 导出 Excel
-
-在排考成功后的结果面板，点击 **"导出Excel"**：
-- Sheet 1：排考总览表
-- Sheet 2：教师监考表
-- Sheet 3：班级通知表
-- Sheet 4：考场签到表
-- Sheet 5：流动监考巡查表
-
-### 6.3 导出 JSON / SQL
-
-在 "导入导出" 页面，可选择导出 JSON 或 SQL 格式。
-
----
+[按版本导出](docs/data-io.md)还支持单独的教师统计、JSON 和 SQL。SQL 只供预置匹配资料的隔离 PostgreSQL 空考表核对。**业务库备份请用完整数据库备份流程。**
 
 ## 七、手动微调
 
-若自动排考结果不理想，可在 "手动微调" 页面调整：
+管理员可对托管现行版本调整时段、考场、监考或锁定状态。调整必须通过整表校验。撤销仅适用于最近一次仍在生效的人工调整。已有考试、巡考或已发布版本时，增改基础资料和导入也会被拒绝。详细限制见[权限表](docs/access-control.md)。
 
-1. **调整考试时段**：拖拽或选择新时段
-2. **更换教室**：选择同一时段内的空闲教室
-3. **更换监考教师**：在教师池中选择替换
-4. **教师对调**：交换两位教师的监考任务
+## 八、常见问题
 
-> 微调后系统会自动检查冲突（教室容量、教师时间冲突等）。
-
----
-
-## 八、常见问题 FAQ
-
-### Q1：排考失败，提示"教室分配失败"
-
-**原因**：总教室容量不足，或单个班级人数超过最大教室容量且无法拆分（超过3个教室限制）。
-
-**解决**：
-- 增加大容量教室（≥ 50人）
-- 或减小班级人数（拆分班级）
-- 或减少同时段考试数量
-
-### Q2：应用排考结果后，排考结果页面仍为空
-
-**原因**：未点击 "应用此排考结果"，或应用时发生错误。
-
-**解决**：
-1. 检查 API 日志：`docker-compose logs api --tail=50`
-2. 重新运行排考 → 应用版本
-3. 确认 `exams` 表有数据：`docker-compose exec db psql -U scheduler -d exam_scheduler -c "SELECT COUNT(*) FROM exams;"`
-
-### Q3：导出 Excel 只有标题栏，没有数据
-
-**原因**：同 Q2，`exams` 表为空。
-
-### Q4：前端页面白屏或按钮无反应
-
-**原因**：浏览器缓存了旧版 `app.js`。
-
-**解决**：按 `Ctrl + F5` 强制刷新。
-
-### Q5：时段管理页面为空
-
-**原因**：`time_slots` 表数据被删除。
-
-**解决**：前端 "导入导出" → "重置标准时段"，或调用 `POST /api/import-export/init-time-slots`。
-
-### Q6：Docker 启动时 5432 端口冲突
-
-**原因**：本地已安装 PostgreSQL 并占用了 5432。
-
-**解决**：Docker 内部映射不会冲突。若需要在宿主机用 psql 连接容器数据库，使用：
-```powershell
-docker-compose exec db psql -U scheduler -d exam_scheduler
-```
-
-### Q7：审计日志页面始终显示"暂无数据"
-
-**原因**：系统尚未产生审计记录（当前各路由未显式写入审计日志）。
-
-**解决**：此为已知待优化项，不影响排考核心功能。
-
----
-
-## 附录：快速命令速查
-
-```powershell
-# 启动
-docker-compose up -d
-
-# 查看日志
-docker-compose logs api --tail=100
-
-# 进入数据库
-docker-compose exec db psql -U scheduler -d exam_scheduler
-
-# 重置数据库（删表重建）
-docker-compose down -v
-docker-compose up -d
-
-# 手动运行初始化脚本
-docker-compose exec api python init_db.py
-
-# 重新构建镜像
-docker-compose up -d --build
-```
+| 现象 | 优先检查 |
+| --- | --- |
+| 健康检查正常，但业务页面空白 | 查看 API 日志和时段接口，按第二节核对数据库连接与迁移状态 |
+| 时段模板不足 | 区分日期记录与模板，核对备份后用初始化脚本补齐。网页仅允许在准备考试日历前补模板 |
+| 教室分配失败 | 核对同时段考试人数、启用教室的容量和分班限制 |
+| 结果为空或报表只有表头 | 核对是否只有草稿、选中了哪个版本、当前正式考试记录是否存在，保留现场再排查 |
+| 修改配置后仍连接旧库 | 检查进程环境中的主机或 URL 是否覆盖了 `.env` 配置，并核对 Compose 容器是否已按新配置重建 |
+| 数据库端口 5432 被占用 | 保留已有数据库。若需另设宿主机端口，仅更改 Compose 的宿主机侧映射和本机连接端口，容器仍使用 `db:5432` |
+| 更新后静态页面仍显示旧内容 | 在浏览器中强制刷新并核对静态文件路径，区分 Nginx 默认页与 Vite 开发页 |
+| 审计日志缺失 | 部分操作未写入审计表。保留操作时间、版本号和服务日志，结合数据库备份核对实际改动 |

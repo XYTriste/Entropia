@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
+import { API_BASE_URL } from '@/api/client';
 
 export default function Footer() {
   const [time, setTime] = useState(new Date());
@@ -12,7 +13,7 @@ export default function Footer() {
   // 检测后端服务状态
   const checkBackendStatus = useCallback(async () => {
     try {
-      const response = await fetch('/api/chat/status', {
+      const response = await fetch(`${API_BASE_URL}/api/health`, {
         method: 'GET',
         signal: AbortSignal.timeout(3000),  // 3秒超时
       });

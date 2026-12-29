@@ -3,7 +3,8 @@
  */
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import * as api from '@/api/students'
-import type { StudentCreate, StudentUpdate, SearchParams } from '@/api/students'
+import type { StudentCreate, StudentUpdate } from '@/api/students'
+import type { SearchParams } from '@/api/types'
 
 const keys = {
   all: ['students'] as const,
@@ -51,14 +52,6 @@ export function useDeleteStudent() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: api.deleteStudent,
-    onSuccess: () => qc.invalidateQueries({ queryKey: keys.all }),
-  })
-}
-
-export function useImportStudents() {
-  const qc = useQueryClient()
-  return useMutation({
-    mutationFn: api.importStudents,
     onSuccess: () => qc.invalidateQueries({ queryKey: keys.all }),
   })
 }

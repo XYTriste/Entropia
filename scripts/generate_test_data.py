@@ -28,6 +28,7 @@ sys.path.insert(0, project_root)
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker, Session
+from app.db_url import database_url
 
 try:
     from app.models.base import Base
@@ -86,19 +87,6 @@ COURSE_DATA = [
     {"name": "机器学习", "course_type": "major", "needs_ab": True},
     {"name": "Web开发技术", "course_type": "major", "needs_ab": False},
 ]
-
-
-def get_database_url() -> str:
-    url = os.environ.get("SCHEDULER_DATABASE_SYNC_URL")
-    if url:
-        return url
-    async_url = os.environ.get("SCHEDULER_DATABASE_URL", "")
-    if async_url:
-        return async_url.replace("postgresql+asyncpg", "postgresql", 1)
-    raise RuntimeError(
-        "未找到数据库连接配置。请设置环境变量 SCHEDULER_DATABASE_SYNC_URL 或 SCHEDULER_DATABASE_URL。"
-        "参考 .env.example 文件配置。"
-    )
 
 
 def generate_majors():
@@ -431,11 +419,8 @@ def generate_test_data():
     print("考试排考系统 - 测试数据生成")
     print("=" * 60)
 
-    db_url = get_database_url()
-    print(f"[INFO] 数据库连接: {db_url.replace('://', '://***:***@')}")
-
     try:
-        engine = create_engine(db_url, echo=False)
+        engine = create_engine(database_url(), echo=False)
 
         with engine.connect() as conn:
             conn.execute(text("SELECT version()"))
@@ -470,10 +455,11 @@ def generate_test_data():
         print(f"  课程-班级:   {stats['course_classes']} 条关联")
         print("=" * 60)
 
-    except Exception as e:
-        print(f"[ERROR] 测试数据生成失败: {e}")
-        import traceback
-        traceback.print_exc()
+    except RuntimeError as exc:
+        print(f"[ERROR] {exc}")
+        sys.exit(1)
+    except Exception as exc:
+        print(f"[ERROR] 测试数据生成失败（{type(exc).__name__}），请检查连接和测试库结构。")
         sys.exit(1)
 
 

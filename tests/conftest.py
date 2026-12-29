@@ -5,24 +5,33 @@
 使用 SQLite 内存数据库，确保测试独立且快速。
 """
 
-import asyncio
-import enum
+import os
+from datetime import datetime, timezone
 from typing import AsyncGenerator, List
 
 import pytest
 import pytest_asyncio
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import NullPool
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
 
-import sys
-import os
+# 在导入应用前隔离本机 .env。仅显式的迁移测试可使用独立测试库。
+os.environ.pop("SCHEDULER_DATABASE_HOST", None)
+os.environ["SCHEDULER_DATABASE_URL"] = "postgresql+asyncpg://test@127.0.0.1:1/test"
+os.environ["SCHEDULER_DATABASE_SYNC_URL"] = "postgresql://test@127.0.0.1:1/test"
+os.environ["USE_DEEPSEEK"] = "false"
+os.environ["DEEPSEEK_API_KEY"] = ""
 
-# 确保 app 模块可导入
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from app.config import AISettings, Settings
+
+for settings_class in (Settings, AISettings):
+    settings_class.model_config["env_file"] = None
 
 from app.main import app
+from app.config import get_settings
+from scripts.create_account import issue_account
+from tests.task_client import TaskClient
 from app.database import get_db
 from app.models import (
     Teacher,
@@ -35,9 +44,7 @@ from app.models import (
     TimeSlot,
     Exam,
     ExamClassroom,
-    ExamClassroomClass,
     ExamTeacher,
-    PatrolTeacher,
     AuditLog,
     ScheduleVersion,
     Base,
@@ -84,60 +91,66 @@ TIME_SLOTS = [
 # ============================================================
 
 
-@pytest.fixture(scope="session")
-def event_loop():
-    """创建会话级别的事件循环"""
-    loop = asyncio.get_event_loop_policy().new_event_loop()
-    yield loop
-    loop.close()
+@pytest.fixture(autouse=True)
+def isolate_runtime_state(monkeypatch):
+    """任务随数据库隔离，关闭本地调试日志。"""
+    monkeypatch.setattr("app.engine.scheduler_logger.log_exam_allocation", lambda *a, **kw: None)
 
 
-@pytest_asyncio.fixture(scope="session")
+@pytest_asyncio.fixture
 async def engine():
-    """创建测试数据库引擎 (SQLite 内存)"""
-    engine = create_async_engine(
-        TEST_DATABASE_URL,
-        poolclass=NullPool,
-        echo=False,
-    )
-    yield engine
-    await engine.dispose()
+    """每个用例独享一个连接，保证建表和请求共用同一内存库。"""
+    engine = create_async_engine(TEST_DATABASE_URL, poolclass=StaticPool)
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def enable_foreign_keys(connection, _):
+        connection.execute("PRAGMA foreign_keys=ON")
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        yield engine
+    finally:
+        await engine.dispose()
 
 
-@pytest_asyncio.fixture(scope="function")
-async def tables(engine):
-    """每次测试前创建所有表，测试后删除"""
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    yield
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
-
-
-@pytest_asyncio.fixture(scope="function")
-async def db_session(engine, tables) -> AsyncGenerator[AsyncSession, None]:
-    """提供数据库会话，使用事务回滚保证隔离"""
-    async_session = sessionmaker(
-        engine,
-        class_=AsyncSession,
-        expire_on_commit=False,
-        autocommit=False,
-        autoflush=False,
-    )
-    async with async_session() as session:
+@pytest_asyncio.fixture
+async def db_session(engine) -> AsyncGenerator[AsyncSession, None]:
+    """丢弃整座内存库，即使被测路由显式 commit 也不会影响下一条测试。"""
+    async with async_sessionmaker(engine, expire_on_commit=False, autoflush=False)() as session:
         yield session
 
 
+@pytest.fixture
+def access_codes(monkeypatch):
+    accounts = {}
+    codes = {}
+    for role in ("viewer", "operator", "exporter", "admin"):
+        name = f"test-{role}"
+        code, entry = issue_account(name, role)
+        accounts.update(entry)
+        codes[role] = (name, code)
+    monkeypatch.setattr(get_settings(), "ACCOUNTS", accounts)
+    return codes
+
+
 @pytest_asyncio.fixture(scope="function")
-async def client(db_session) -> AsyncGenerator[AsyncClient, None]:
+async def client(db_session, monkeypatch, access_codes) -> AsyncGenerator[AsyncClient, None]:
     """提供 FastAPI 异步 HTTP 客户端，依赖注入覆盖数据库连接"""
     async def override_get_db():
-        yield db_session
+        try:
+            yield db_session
+            await db_session.commit()
+        except Exception:
+            await db_session.rollback()
+            raise
 
-    app.dependency_overrides[get_db] = override_get_db
-    async with AsyncClient(app=app, base_url="http://test") as ac:
+    monkeypatch.setitem(app.dependency_overrides, get_db, override_get_db)
+    async with TaskClient(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False, autoflush=False),
+        transport=ASGITransport(app=app), base_url="http://test", auth=access_codes["admin"]
+    ) as ac:
         yield ac
-    app.dependency_overrides.clear()
 
 
 @pytest_asyncio.fixture(scope="function")
@@ -213,7 +226,7 @@ async def sample_classes(db_session, sample_majors) -> List[Class]:
     classes = []
     for i in range(40):
         major = sample_majors[i % 5]
-        grade = 2023 if i < 20 else 2024
+        grade = 1 if i < 20 else 2
         classes.append(
             Class(
                 name=f"班级{i+1:02d}",
@@ -246,7 +259,7 @@ async def sample_students(db_session, sample_classes) -> List[Student]:
 
 
 @pytest_asyncio.fixture(scope="function")
-async def sample_courses(db_session) -> List[Course]:
+async def sample_courses(db_session, sample_time_slots) -> List[Course]:
     """预置课程数据：12门课程 (含公共课和专业课)"""
     course_data = [
         # 公共课
@@ -272,13 +285,34 @@ async def sample_courses(db_session) -> List[Course]:
                 course_type=ctype,
                 needs_ab=needs_ab,
                 dept_assigned_date=dept_date,
-                dept_assigned_time_slot_id=dept_slot,
+                dept_assigned_time_slot_id=sample_time_slots[dept_slot - 1].id if dept_slot else None,
                 is_active=True,
             )
         )
     db_session.add_all(courses)
     await db_session.flush()
     return courses
+
+
+@pytest.fixture
+async def full_inputs(
+    client,
+    db_session,
+    sample_classes,
+    sample_classrooms,
+    sample_teachers,
+    sample_time_slots,
+):
+    course = Course(name="新课", course_type=CourseType.MAJOR)
+    db_session.add(course)
+    await db_session.flush()
+    group = sample_classes[0]
+    db_session.add(CourseClass(course_id=course.id, class_id=group.id, grade=group.grade))
+    await db_session.commit()
+    generated = await client.post(
+        "/api/time-slots/generate", json={"start_date": "2026-06-01", "weeks": 1}
+    )
+    assert generated.status_code == 200, generated.text
 
 
 @pytest_asyncio.fixture(scope="function")
@@ -331,7 +365,7 @@ async def sample_course_classes(db_session, sample_courses, sample_classes) -> L
 
 
 @pytest_asyncio.fixture(scope="function")
-async def sample_exam(db_session, sample_courses, sample_time_slots, sample_classrooms) -> Exam:
+async def sample_exam(db_session, sample_courses, sample_time_slots, sample_classrooms, sample_teachers) -> Exam:
     """预置单个考试数据 (含教室和教师分配)"""
     exam = Exam(
         course_id=sample_courses[0].id,
@@ -352,7 +386,13 @@ async def sample_exam(db_session, sample_courses, sample_time_slots, sample_clas
     await db_session.flush()
 
     # 固定监考
-    teacher_a = sample_classrooms  # placeholder, actual teacher needed
+    for teacher in sample_teachers[:2]:
+        db_session.add(ExamTeacher(
+            exam_id=exam.id, teacher_id=teacher.id, classroom_id=ec.classroom_id,
+        ))
+        teacher.current_slots = 1
+    await db_session.flush()
+    await db_session.refresh(exam, ["classroom_assignments", "teacher_assignments"])
     return exam
 
 
@@ -364,6 +404,7 @@ async def sample_schedule_version(db_session) -> ScheduleVersion:
         status=ScheduleVersionStatus.DRAFT,
         description="测试版本",
         data_snapshot='{"exams": []}',
+        created_at=datetime.now(timezone.utc),
     )
     db_session.add(version)
     await db_session.flush()
@@ -381,6 +422,7 @@ async def sample_audit_log(db_session) -> AuditLog:
         new_value='{"status": "scheduled"}',
         reason="自动排考",
         operator="system",
+        created_at=datetime.now(timezone.utc),
     )
     db_session.add(log)
     await db_session.flush()

@@ -10,29 +10,27 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.models import (
-    Teacher,
-    Major,
     Class,
-    Student,
     Classroom,
     Course,
     CourseClass,
-    TimeSlot,
     Exam,
     ExamClassroom,
     ExamClassroomClass,
     ExamTeacher,
+    Major,
     PatrolTeacher,
-    AuditLog,
-    ScheduleVersion,
+    Student,
+    Teacher,
+    TimeSlot,
 )
-from app.models.teacher import TeacherType
 from app.models.classroom import ClassroomType
 from app.models.course import CourseType
-from app.models.exam import ExamStatus, ExamLabel
-from app.models.schedule_version import ScheduleVersionStatus
+from app.models.exam import ExamLabel, ExamStatus
 from app.models.exam_teacher import ExamTeacherRole
-
+from app.models.schedule_version import ScheduleVersionStatus
+from app.models.teacher import TeacherType
+from tests.factories import AuditLogFactory, ScheduleVersionFactory
 
 # ============================================================
 # Teacher 模型测试
@@ -88,7 +86,9 @@ class TestTeacher:
 
     async def test_teacher_max_slots_zero(self, db_session):
         """测试 max_slots=0 表示不参与监考"""
-        teacher = Teacher(name="不参与", teacher_type=TeacherType.FULL_TIME, max_slots=0)
+        teacher = Teacher(
+            name="不参与", teacher_type=TeacherType.FULL_TIME, max_slots=0
+        )
         db_session.add(teacher)
         await db_session.flush()
 
@@ -137,16 +137,18 @@ class TestMajor:
         m1 = Major(name="唯一专业")
         m2 = Major(name="唯一专业")
         db_session.add_all([m1, m2])
-        await db_session.flush()
-
         with pytest.raises(IntegrityError):
-            await db_session.commit()
+            await db_session.flush()
 
-    async def test_major_relation_classes(self, db_session, sample_majors, sample_classes):
+    async def test_major_relation_classes(
+        self, db_session, sample_majors, sample_classes
+    ):
         """测试专业与班级的关联关系"""
         major = sample_majors[0]
         major_classes = [c for c in sample_classes if c.major_id == major.id]
-        assert len(major_classes) > 0
+        await db_session.refresh(major, ["classes"])
+        assert len(major_classes) == 8
+        assert {c.id for c in major.classes} == {c.id for c in major_classes}
 
 
 # ============================================================
@@ -162,7 +164,7 @@ class TestClass:
         cls = Class(
             name="软件2301",
             major_id=sample_majors[0].id,
-            grade=2023,
+            grade=1,
             student_count=30,
         )
         db_session.add(cls)
@@ -170,29 +172,33 @@ class TestClass:
 
         assert cls.id is not None
         assert cls.name == "软件2301"
-        assert cls.grade == 2023
+        assert cls.grade == 1
 
     async def test_class_unique_constraint(self, db_session, sample_majors):
         """测试班级(name, grade)联合唯一约束"""
-        c1 = Class(name="同班", major_id=sample_majors[0].id, grade=2023, student_count=30)
-        c2 = Class(name="同班", major_id=sample_majors[1].id, grade=2023, student_count=35)
+        c1 = Class(name="同班", major_id=sample_majors[0].id, grade=1, student_count=30)
+        c2 = Class(name="同班", major_id=sample_majors[1].id, grade=1, student_count=35)
         db_session.add_all([c1, c2])
-        await db_session.flush()
-
         with pytest.raises(IntegrityError):
-            await db_session.commit()
+            await db_session.flush()
 
-    async def test_class_relation_major(self, db_session, sample_classes, sample_majors):
+    async def test_class_relation_major(
+        self, db_session, sample_classes, sample_majors
+    ):
         """测试班级与专业的关联"""
         cls = sample_classes[0]
         major = next(m for m in sample_majors if m.id == cls.major_id)
-        assert major is not None
-        assert major.name != ""
+        await db_session.refresh(cls, ["major"])
+        assert cls.major == major
 
     async def test_class_different_grade_same_name(self, db_session, sample_majors):
         """测试同名的班级在不同年级可以共存"""
-        c1 = Class(name="同名班", major_id=sample_majors[0].id, grade=2023, student_count=30)
-        c2 = Class(name="同名班", major_id=sample_majors[0].id, grade=2024, student_count=35)
+        c1 = Class(
+            name="同名班", major_id=sample_majors[0].id, grade=1, student_count=30
+        )
+        c2 = Class(
+            name="同名班", major_id=sample_majors[0].id, grade=2, student_count=35
+        )
         db_session.add_all([c1, c2])
         await db_session.commit()
 
@@ -225,19 +231,24 @@ class TestStudent:
 
     async def test_student_unique_student_no(self, db_session, sample_classes):
         """测试学号唯一性约束"""
-        s1 = Student(student_no="2023001001", name="张三", class_id=sample_classes[0].id)
-        s2 = Student(student_no="2023001001", name="李四", class_id=sample_classes[1].id)
+        s1 = Student(
+            student_no="2023001001", name="张三", class_id=sample_classes[0].id
+        )
+        s2 = Student(
+            student_no="2023001001", name="李四", class_id=sample_classes[1].id
+        )
         db_session.add_all([s1, s2])
-        await db_session.flush()
-
         with pytest.raises(IntegrityError):
-            await db_session.commit()
+            await db_session.flush()
 
-    async def test_student_relation_class(self, db_session, sample_students, sample_classes):
+    async def test_student_relation_class(
+        self, db_session, sample_students, sample_classes
+    ):
         """测试学生与班级的关联"""
         student = sample_students[0]
         cls = next(c for c in sample_classes if c.id == student.class_id)
-        assert cls is not None
+        await db_session.refresh(student, ["class_"])
+        assert student.class_ == cls
 
 
 # ============================================================
@@ -284,10 +295,8 @@ class TestClassroom:
         r1 = Classroom(name="A-101", capacity=50, room_type=ClassroomType.REGULAR)
         r2 = Classroom(name="A-101", capacity=60, room_type=ClassroomType.REGULAR)
         db_session.add_all([r1, r2])
-        await db_session.flush()
-
         with pytest.raises(IntegrityError):
-            await db_session.commit()
+            await db_session.flush()
 
     async def test_classroom_capacity_positive(self, db_session):
         """测试教室容量必须为正数"""
@@ -374,27 +383,33 @@ class TestCourse:
 class TestCourseClass:
     """课程-班级关联测试"""
 
-    async def test_create_course_class_link(self, db_session, sample_courses, sample_classes):
+    async def test_create_course_class_link(
+        self, db_session, sample_courses, sample_classes
+    ):
         """测试创建课程-班级关联"""
         link = CourseClass(
             course_id=sample_courses[0].id,
             class_id=sample_classes[0].id,
-            grade=2023,
+            grade=1,
         )
         db_session.add(link)
         await db_session.flush()
 
         assert link.id is not None
 
-    async def test_course_class_unique_constraint(self, db_session, sample_courses, sample_classes):
+    async def test_course_class_unique_constraint(
+        self, db_session, sample_courses, sample_classes
+    ):
         """测试(course_id, class_id, grade)联合唯一约束"""
-        link1 = CourseClass(course_id=sample_courses[0].id, class_id=sample_classes[0].id, grade=2023)
-        link2 = CourseClass(course_id=sample_courses[0].id, class_id=sample_classes[0].id, grade=2023)
+        link1 = CourseClass(
+            course_id=sample_courses[0].id, class_id=sample_classes[0].id, grade=1
+        )
+        link2 = CourseClass(
+            course_id=sample_courses[0].id, class_id=sample_classes[0].id, grade=1
+        )
         db_session.add_all([link1, link2])
-        await db_session.flush()
-
         with pytest.raises(IntegrityError):
-            await db_session.commit()
+            await db_session.flush()
 
 
 # ============================================================
@@ -423,18 +438,37 @@ class TestTimeSlot:
 
     async def test_time_slot_continuous(self, db_session):
         """测试连续时段标记：T1-T2连续，T2-T3不连续"""
-        ts1 = TimeSlot(day_of_week=1, slot_code="T1", start_time="08:30", end_time="10:10", is_continuous=True)
-        ts2 = TimeSlot(day_of_week=1, slot_code="T2", start_time="10:20", end_time="12:00", is_continuous=False)
+        ts1 = TimeSlot(
+            day_of_week=1,
+            slot_code="T1",
+            start_time="08:30",
+            end_time="10:10",
+            is_continuous=True,
+        )
+        ts2 = TimeSlot(
+            day_of_week=1,
+            slot_code="T2",
+            start_time="10:20",
+            end_time="12:00",
+            is_continuous=False,
+        )
         db_session.add_all([ts1, ts2])
         await db_session.flush()
 
         assert ts1.is_continuous is True
         assert ts2.is_continuous is False
 
-    @pytest.mark.parametrize("day,slot_code", [
-        (1, "T1"), (1, "T2"), (1, "T3"), (1, "T4"),
-        (5, "T1"), (5, "T4"),
-    ])
+    @pytest.mark.parametrize(
+        "day,slot_code",
+        [
+            (1, "T1"),
+            (1, "T2"),
+            (1, "T3"),
+            (1, "T4"),
+            (5, "T1"),
+            (5, "T4"),
+        ],
+    )
     async def test_time_slot_various(self, db_session, day, slot_code):
         """参数化测试各种时段创建"""
         ts = TimeSlot(
@@ -473,7 +507,9 @@ class TestExam:
         assert exam.exam_label == ExamLabel.A
         assert exam.status == ExamStatus.SCHEDULED
 
-    async def test_create_exam_without_label(self, db_session, sample_courses, sample_time_slots):
+    async def test_create_exam_without_label(
+        self, db_session, sample_courses, sample_time_slots
+    ):
         """测试创建无标签的考试（非AB卷）"""
         exam = Exam(
             course_id=sample_courses[0].id,
@@ -506,10 +542,8 @@ class TestExam:
         e1 = Exam(course_id=sample_courses[0].id, exam_label=ExamLabel.A)
         e2 = Exam(course_id=sample_courses[0].id, exam_label=ExamLabel.A)
         db_session.add_all([e1, e2])
-        await db_session.flush()
-
         with pytest.raises(IntegrityError):
-            await db_session.commit()
+            await db_session.flush()
 
     async def test_exam_label_values(self, db_session, sample_courses):
         """测试AB卷标签值"""
@@ -530,10 +564,12 @@ class TestExam:
 class TestExamClassroom:
     """考试-教室关联测试"""
 
-    async def test_create_exam_classroom(self, db_session, sample_exam, sample_classrooms):
+    async def test_create_exam_classroom(
+        self, db_session, sample_courses, sample_classrooms
+    ):
         """测试创建考试教室关联"""
         # 需要先创建一个考试
-        exam = Exam(course_id=1)
+        exam = Exam(course_id=sample_courses[0].id)
         db_session.add(exam)
         await db_session.flush()
 
@@ -548,19 +584,23 @@ class TestExamClassroom:
         assert ec.id is not None
         assert ec.total_students == 45
 
-    async def test_exam_classroom_unique_constraint(self, db_session, sample_classrooms):
+    async def test_exam_classroom_unique_constraint(
+        self, db_session, sample_courses, sample_classrooms
+    ):
         """测试(exam_id, classroom_id)唯一约束"""
-        exam = Exam(course_id=1)
+        exam = Exam(course_id=sample_courses[0].id)
         db_session.add(exam)
         await db_session.flush()
 
-        ec1 = ExamClassroom(exam_id=exam.id, classroom_id=sample_classrooms[0].id, total_students=40)
-        ec2 = ExamClassroom(exam_id=exam.id, classroom_id=sample_classrooms[0].id, total_students=50)
+        ec1 = ExamClassroom(
+            exam_id=exam.id, classroom_id=sample_classrooms[0].id, total_students=40
+        )
+        ec2 = ExamClassroom(
+            exam_id=exam.id, classroom_id=sample_classrooms[0].id, total_students=50
+        )
         db_session.add_all([ec1, ec2])
-        await db_session.flush()
-
         with pytest.raises(IntegrityError):
-            await db_session.commit()
+            await db_session.flush()
 
 
 # ============================================================
@@ -571,13 +611,17 @@ class TestExamClassroom:
 class TestExamClassroomClass:
     """考试-教室-班级关联测试"""
 
-    async def test_create_exam_classroom_class(self, db_session, sample_classes):
+    async def test_create_exam_classroom_class(
+        self, db_session, sample_classes, sample_courses, sample_classrooms
+    ):
         """测试创建考试教室班级关联"""
-        exam = Exam(course_id=1)
+        exam = Exam(course_id=sample_courses[0].id)
         db_session.add(exam)
         await db_session.flush()
 
-        ec = ExamClassroom(exam_id=exam.id, classroom_id=1, total_students=40)
+        ec = ExamClassroom(
+            exam_id=exam.id, classroom_id=sample_classrooms[0].id, total_students=40
+        )
         db_session.add(ec)
         await db_session.flush()
 
@@ -591,23 +635,29 @@ class TestExamClassroomClass:
 
         assert ecc.id is not None
 
-    async def test_exam_classroom_class_unique(self, db_session, sample_classes):
+    async def test_exam_classroom_class_unique(
+        self, db_session, sample_classes, sample_courses, sample_classrooms
+    ):
         """测试(exam_classroom_id, class_id)唯一约束"""
-        exam = Exam(course_id=1)
+        exam = Exam(course_id=sample_courses[0].id)
         db_session.add(exam)
         await db_session.flush()
 
-        ec = ExamClassroom(exam_id=exam.id, classroom_id=1, total_students=40)
+        ec = ExamClassroom(
+            exam_id=exam.id, classroom_id=sample_classrooms[0].id, total_students=40
+        )
         db_session.add(ec)
         await db_session.flush()
 
-        ecc1 = ExamClassroomClass(exam_classroom_id=ec.id, class_id=sample_classes[0].id, student_count=40)
-        ecc2 = ExamClassroomClass(exam_classroom_id=ec.id, class_id=sample_classes[0].id, student_count=40)
+        ecc1 = ExamClassroomClass(
+            exam_classroom_id=ec.id, class_id=sample_classes[0].id, student_count=40
+        )
+        ecc2 = ExamClassroomClass(
+            exam_classroom_id=ec.id, class_id=sample_classes[0].id, student_count=40
+        )
         db_session.add_all([ecc1, ecc2])
-        await db_session.flush()
-
         with pytest.raises(IntegrityError):
-            await db_session.commit()
+            await db_session.flush()
 
 
 # ============================================================
@@ -618,9 +668,11 @@ class TestExamClassroomClass:
 class TestExamTeacher:
     """考试-教师关联测试"""
 
-    async def test_create_fixed_teacher(self, db_session, sample_teachers):
+    async def test_create_fixed_teacher(
+        self, db_session, sample_teachers, sample_courses, sample_classrooms
+    ):
         """测试创建固定监考教师关联"""
-        exam = Exam(course_id=1)
+        exam = Exam(course_id=sample_courses[0].id)
         db_session.add(exam)
         await db_session.flush()
 
@@ -628,7 +680,7 @@ class TestExamTeacher:
             exam_id=exam.id,
             teacher_id=sample_teachers[0].id,
             role=ExamTeacherRole.FIXED,
-            classroom_id=1,
+            classroom_id=sample_classrooms[0].id,
         )
         db_session.add(et)
         await db_session.flush()
@@ -636,9 +688,11 @@ class TestExamTeacher:
         assert et.id is not None
         assert et.role == ExamTeacherRole.FIXED
 
-    async def test_create_patrol_teacher(self, db_session, sample_teachers):
+    async def test_create_patrol_teacher(
+        self, db_session, sample_teachers, sample_courses
+    ):
         """测试创建流动监考教师关联"""
-        exam = Exam(course_id=1)
+        exam = Exam(course_id=sample_courses[0].id)
         db_session.add(exam)
         await db_session.flush()
 
@@ -661,7 +715,9 @@ class TestExamTeacher:
 class TestPatrolTeacher:
     """流动监考教师模型测试"""
 
-    async def test_create_patrol_teacher(self, db_session, sample_time_slots, sample_teachers):
+    async def test_create_patrol_teacher(
+        self, db_session, sample_time_slots, sample_teachers
+    ):
         """测试创建流动监考教师记录"""
         pt = PatrolTeacher(
             time_slot_id=sample_time_slots[0].id,
@@ -672,15 +728,19 @@ class TestPatrolTeacher:
 
         assert pt.id is not None
 
-    async def test_patrol_teacher_unique(self, db_session, sample_time_slots, sample_teachers):
+    async def test_patrol_teacher_unique(
+        self, db_session, sample_time_slots, sample_teachers
+    ):
         """测试(time_slot_id, teacher_id)唯一约束"""
-        pt1 = PatrolTeacher(time_slot_id=sample_time_slots[0].id, teacher_id=sample_teachers[0].id)
-        pt2 = PatrolTeacher(time_slot_id=sample_time_slots[0].id, teacher_id=sample_teachers[0].id)
+        pt1 = PatrolTeacher(
+            time_slot_id=sample_time_slots[0].id, teacher_id=sample_teachers[0].id
+        )
+        pt2 = PatrolTeacher(
+            time_slot_id=sample_time_slots[0].id, teacher_id=sample_teachers[0].id
+        )
         db_session.add_all([pt1, pt2])
-        await db_session.flush()
-
         with pytest.raises(IntegrityError):
-            await db_session.commit()
+            await db_session.flush()
 
 
 # ============================================================
@@ -693,7 +753,7 @@ class TestAuditLog:
 
     async def test_create_audit_log(self, db_session):
         """测试创建审计日志"""
-        log = AuditLog(
+        log = AuditLogFactory(
             action="create",
             entity_type="exam",
             entity_id=1,
@@ -714,7 +774,11 @@ class TestAuditLog:
         actions = ["create", "update", "delete", "transfer", "swap", "schedule"]
         logs = []
         for action in actions:
-            logs.append(AuditLog(action=action, entity_type="exam", entity_id=1, operator="admin"))
+            logs.append(
+                AuditLogFactory(
+                    action=action, entity_type="exam", entity_id=1, operator="admin"
+                )
+            )
         db_session.add_all(logs)
         await db_session.flush()
 
@@ -733,7 +797,7 @@ class TestScheduleVersion:
 
     async def test_create_version(self, db_session):
         """测试创建排考版本"""
-        version = ScheduleVersion(
+        version = ScheduleVersionFactory(
             version_no="20240101-001",
             status=ScheduleVersionStatus.DRAFT,
             description="测试版本",
@@ -746,19 +810,27 @@ class TestScheduleVersion:
 
     async def test_version_unique_version_no(self, db_session):
         """测试版本号唯一约束"""
-        v1 = ScheduleVersion(version_no="V001", status=ScheduleVersionStatus.DRAFT)
-        v2 = ScheduleVersion(version_no="V001", status=ScheduleVersionStatus.PUBLISHED)
+        v1 = ScheduleVersionFactory(
+            version_no="V001", status=ScheduleVersionStatus.DRAFT
+        )
+        v2 = ScheduleVersionFactory(
+            version_no="V001", status=ScheduleVersionStatus.PUBLISHED
+        )
         db_session.add_all([v1, v2])
-        await db_session.flush()
-
         with pytest.raises(IntegrityError):
-            await db_session.commit()
+            await db_session.flush()
 
     async def test_version_status_values(self, db_session):
         """测试版本状态枚举值"""
-        v1 = ScheduleVersion(version_no="V001", status=ScheduleVersionStatus.DRAFT)
-        v2 = ScheduleVersion(version_no="V002", status=ScheduleVersionStatus.PUBLISHED)
-        v3 = ScheduleVersion(version_no="V003", status=ScheduleVersionStatus.ARCHIVED)
+        v1 = ScheduleVersionFactory(
+            version_no="V001", status=ScheduleVersionStatus.DRAFT
+        )
+        v2 = ScheduleVersionFactory(
+            version_no="V002", status=ScheduleVersionStatus.PUBLISHED
+        )
+        v3 = ScheduleVersionFactory(
+            version_no="V003", status=ScheduleVersionStatus.ARCHIVED
+        )
         db_session.add_all([v1, v2, v3])
         await db_session.flush()
 
@@ -775,27 +847,35 @@ class TestScheduleVersion:
 class TestRelationships:
     """模型关系测试"""
 
-    async def test_teacher_exam_teachers_relation(self, db_session, sample_teachers):
+    async def test_teacher_exam_teachers_relation(
+        self, db_session, sample_teachers, sample_courses
+    ):
         """测试教师的exam_teachers关系"""
         teacher = sample_teachers[0]
-        exam = Exam(course_id=1)
+        exam = Exam(course_id=sample_courses[0].id)
         db_session.add(exam)
         await db_session.flush()
 
-        et = ExamTeacher(exam_id=exam.id, teacher_id=teacher.id, role=ExamTeacherRole.FIXED)
+        et = ExamTeacher(
+            exam_id=exam.id, teacher_id=teacher.id, role=ExamTeacherRole.FIXED
+        )
         db_session.add(et)
         await db_session.flush()
 
-        assert len(teacher.exam_teachers) >= 0  # relationship 已建立
+        await db_session.refresh(teacher, ["exam_teachers"])
+        assert teacher.exam_teachers == [et]
 
-    async def test_teacher_patrol_relation(self, db_session, sample_teachers, sample_time_slots):
+    async def test_teacher_patrol_relation(
+        self, db_session, sample_teachers, sample_time_slots
+    ):
         """测试教师的patrol_assignments关系"""
         teacher = sample_teachers[0]
         pt = PatrolTeacher(time_slot_id=sample_time_slots[0].id, teacher_id=teacher.id)
         db_session.add(pt)
         await db_session.flush()
 
-        assert len(teacher.patrol_assignments) >= 0
+        await db_session.refresh(teacher, ["patrol_assignments"])
+        assert teacher.patrol_assignments == [pt]
 
     async def test_class_students_relation(self, db_session, sample_classes):
         """测试班级的students关系"""
@@ -804,7 +884,8 @@ class TestRelationships:
         db_session.add(student)
         await db_session.flush()
 
-        assert len(cls.students) >= 0
+        await db_session.refresh(cls, ["students"])
+        assert cls.students == [student]
 
     async def test_course_exams_cascade_delete(self, db_session, sample_courses):
         """测试课程的级联删除：删除课程同时删除关联考试"""
@@ -820,7 +901,9 @@ class TestRelationships:
         await db_session.flush()
 
         # 考试应被级联删除
-        result = await db_session.execute(select(Exam).where(Exam.course_id == course.id))
+        result = await db_session.execute(
+            select(Exam).where(Exam.course_id == course.id)
+        )
         assert result.scalar_one_or_none() is None
 
 
@@ -848,15 +931,13 @@ class TestDatabaseConstraints:
         with pytest.raises(IntegrityError):
             await db_session.flush()
 
-    async def test_invalid_teacher_type(self, db_session):
-        """测试无效教师类型"""
+    def test_invalid_teacher_type(self):
+        """SQLAlchemy 不在模型构造时校验枚举，直接验证枚举拒绝非法值。"""
         with pytest.raises(ValueError):
-            Teacher(name="无效", teacher_type="invalid_type")
+            TeacherType("invalid_type")
 
-    async def test_negative_max_slots(self, db_session):
-        """测试负数的max_slots可以创建但无意义"""
-        teacher = Teacher(name="负值测试", max_slots=-1)
-        db_session.add(teacher)
-        await db_session.flush()
-
-        assert teacher.max_slots == -1  # SQLite允许，业务层应校验
+    async def test_unknown_course_rejected(self, db_session):
+        """外键应当阻止写入引用不存在课程的考试。"""
+        db_session.add(Exam(course_id=99999))
+        with pytest.raises(IntegrityError):
+            await db_session.flush()

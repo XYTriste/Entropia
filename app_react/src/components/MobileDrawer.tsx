@@ -13,6 +13,8 @@ import {
   Menu,
 } from 'lucide-react';
 
+import { useAccess } from './SessionGate';
+
 const navItems = [
   { label: '仪表盘', path: '/dashboard', icon: LayoutDashboard },
   { label: '基础数据', path: '/base-data', icon: Settings },
@@ -25,6 +27,7 @@ const navItems = [
 ];
 
 export default function MobileDrawer() {
+  const { name, roleLabel, isAdmin, canWrite } = useAccess();
   const [open, setOpen] = useState(false);
   const location = useLocation();
 
@@ -81,6 +84,8 @@ export default function MobileDrawer() {
 
         <nav className="p-4 space-y-1">
           {navItems.map((item) => {
+              if (item.path === '/audit-logs' && !isAdmin) return null;
+              if (item.path === '/scheduler' && !canWrite) return null;
             const Icon = item.icon;
             const isActive = location.pathname === item.path;
             return (
@@ -103,9 +108,9 @@ export default function MobileDrawer() {
         <div className="absolute bottom-0 left-0 right-0 p-4 border-t border-[#F3F4F6] dark:border-[#30363D]">
           <div className="flex items-center gap-3 px-4 py-2">
             <div className="w-8 h-8 rounded-full border border-[#C8CDD3] dark:border-[#484F58] flex items-center justify-center bg-white/80 dark:bg-[#21262D]">
-              <span className="text-xs font-medium text-[#8C959F] dark:text-[#8B949E]">管</span>
+              <span className="text-xs font-medium text-[#8C959F] dark:text-[#8B949E]" title={name}>{name.slice(0, 1)}</span>
             </div>
-            <span className="text-sm text-[#8C959F] dark:text-[#8B949E]">管理员</span>
+            <span className="text-sm text-[#8C959F] dark:text-[#8B949E]" title={name}>{roleLabel}</span>
           </div>
         </div>
       </div>

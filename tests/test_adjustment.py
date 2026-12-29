@@ -1,518 +1,566 @@
-"""
-考试排考系统 - 手动微调和调剂测试
+"""在发布后的版本上验证排考微调、调剂与精确撤销。"""
 
-测试手动调整功能：
-- 调时段 (成功、时段冲突、硬约束校验)
-- 换教室 (成功、容量不足、班级数超限)
-- 换教师 (成功、场次超限、策略偏离警告)
-- 重排流动监考
-- 教师交换 (成功、类型变更提示、策略偏离警告)
-- 教师转移 (成功、场次超限拦截)
-- 批量转交 (成功、接收方场次不足拒绝)
-- 撤销操作 (成功、无可撤销操作)
-- 已过期场次禁止调剂
-- 审计日志记录验证
-"""
+import json
 
 import pytest
-from datetime import datetime, timedelta
+from sqlalchemy import select
 
-import sys
-import os
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-
-from app.models import (
-    Teacher, Classroom, Course, TimeSlot, Exam,
-    ExamClassroom, ExamClassroomClass, ExamTeacher,
-    PatrolTeacher, AuditLog,
-)
-from app.models.teacher import TeacherType
-from app.models.classroom import ClassroomType
-from app.models.course import CourseType
-from app.models.exam import ExamStatus, ExamLabel
+from app.models import AuditLog, Classroom, Exam, ExamClassroom, ExamTeacher, PatrolTeacher
 from app.models.exam_teacher import ExamTeacherRole
-from app.models.schedule_version import ScheduleVersion
+from app.utils.validators import (
+    validate_hc03_max_two_classes_per_room,
+    validate_hc04_room_capacity,
+    validate_hc05_teacher_max_slots,
+    validate_hc06_patrol_teacher_count,
+)
+from tests.adjustment_cases import (
+    data,
+    edit,
+    loads,
+    publish,
+    rejected,
+    slot,
+    snapshot,
+    substitute,
+    team,
+)
 
 
-# ============================================================
-# 辅助函数
-# ============================================================
+@pytest.fixture
+async def plan(client, db_session, sample_time_slots):
+    return await publish(client, db_session)
 
 
-async def create_test_exam(db_session, course, time_slot, label=None):
-    """创建测试考试"""
-    exam = Exam(
-        course_id=course.id,
-        time_slot_id=time_slot.id,
-        exam_label=label,
-        status=ExamStatus.SCHEDULED,
+async def free_room(db, exam):
+    used = {r["classroom_id"] for r in exam["classrooms"]}
+    return await db.scalar(
+        select(Classroom.id)
+        .where(Classroom.id.not_in(used), Classroom.is_active, Classroom.capacity >= 25)
+        .order_by(Classroom.id)
     )
-    db_session.add(exam)
-    await db_session.flush()
-    return exam
 
 
-async def create_test_exam_classroom(db_session, exam, classroom, total_students=40):
-    """创建考试-教室关联"""
-    ec = ExamClassroom(
-        exam_id=exam.id,
-        classroom_id=classroom.id,
-        total_students=total_students,
-    )
-    db_session.add(ec)
-    await db_session.flush()
-    return ec
-
-
-async def create_test_exam_teacher(db_session, exam, teacher, role, classroom_id=None):
-    """创建考试-教师关联"""
-    et = ExamTeacher(
-        exam_id=exam.id,
-        teacher_id=teacher.id,
-        role=role,
-        classroom_id=classroom_id,
-    )
-    db_session.add(et)
-    await db_session.flush()
-    return et
-
-
-# ============================================================
-# 调时段测试
-# ============================================================
+async def confirm_undo(client, change, original):
+    undone = await edit(client, "adjustments/undo-last", revision=change["revision"])
+    assert undone["parent_version_id"] == change["version_id"]
+    restored = await snapshot(client, undone["version_id"])
+    assert restored["exams"] == original["exams"]
+    assert restored["patrol_teachers"] == original["patrol_teachers"]
+    return undone
 
 
 class TestAdjustTimeSlot:
-    """调时段测试"""
+    async def test_move_keeps_coverage_and_undo_restores_loads(self, client, db_session, plan):
+        exam, remaining = plan["exams"]
+        initial = await loads(db_session)
+        destination = await slot(db_session, "T3")
+        change = await edit(
+            client,
+            "adjustments/move-exam-time",
+            exam_id=exam["exam_id"],
+            new_time_slot_id=destination,
+        )
+        moved = await snapshot(client, change["version_id"])
+        first, second = moved["exams"]
+        assert first["time_slot_id"] == destination and first["slot_code"] == "T3"
+        assert second == remaining
+        assert set(team(first, "patrol")).isdisjoint(team(second, "patrol"))
+        actual = set(
+            await db_session.execute(select(PatrolTeacher.time_slot_id, PatrolTeacher.teacher_id))
+        )
+        expected = {(e["time_slot_id"], t) for e in moved["exams"] for t in team(e, "patrol")}
+        assert actual == expected
+        assert sum((await loads(db_session)).values()) == sum(initial.values()) + 2
+        await confirm_undo(client, change, plan)
+        assert await loads(db_session) == initial
 
-    async def test_adjust_time_slot_success(self, client, db_session, sample_courses, sample_time_slots):
-        """测试调时段成功"""
-        exam = await create_test_exam(db_session, sample_courses[0], sample_time_slots[0])
+    async def test_room_occupied(self, client, db_session, plan):
+        a, b = plan["exams"]
+        assert a["classrooms"][0]["classroom_id"] == b["classrooms"][0]["classroom_id"]
+        reason = await rejected(
+            client,
+            db_session,
+            "adjustments/move-exam-time",
+            exam_id=a["exam_id"],
+            new_time_slot_id=b["time_slot_id"],
+        )
+        assert "HC-15" in reason
 
-        resp = await client.put("/api/v1/adjustments/time-slot", json={
-            "exam_id": exam.id,
-            "new_time_slot_id": sample_time_slots[1].id,
-            "reason": "时间冲突",
-        })
-        assert resp.status_code in [200, 400]
+    async def test_teacher_occupied(self, client, db_session, sample_time_slots):
+        parallel = await publish(client, db_session, parallel=True, limit=2)
+        a, b = parallel["exams"]
+        await edit(
+            client,
+            "adjustments/move-exam-time",
+            exam_id=b["exam_id"],
+            new_time_slot_id=await slot(db_session, "T3"),
+        )
+        await edit(
+            client,
+            "adjustments/change-teacher",
+            revision=2,
+            exam_id=b["exam_id"],
+            old_teacher_id=team(b)[0],
+            new_teacher_id=team(a)[0],
+        )
+        reason = await rejected(
+            client,
+            db_session,
+            "adjustments/move-exam-time",
+            revision=3,
+            exam_id=b["exam_id"],
+            new_time_slot_id=a["time_slot_id"],
+        )
+        assert "HC-17" in reason
 
-    async def test_adjust_time_slot_conflict(self, client, db_session, sample_courses, sample_time_slots):
-        """测试调至冲突时段"""
-        # 创建两门考试在同一时段
-        exam1 = await create_test_exam(db_session, sample_courses[0], sample_time_slots[0])
-        exam2 = await create_test_exam(db_session, sample_courses[1], sample_time_slots[1])
+    async def test_cannot_move_across_periods(self, client, db_session, plan):
+        other = data(
+            await client.post(
+                "/api/time-slots/generate",
+                json={"start_date": "2026-07-06", "weeks": 1, "new_period": True},
+            )
+        )
+        reason = await rejected(
+            client,
+            db_session,
+            "adjustments/move-exam-time",
+            exam_id=plan["exams"][0]["exam_id"],
+            new_time_slot_id=other["items"][0]["id"],
+        )
+        assert "批次" in reason
 
-        # 将 exam2 调到 exam1 的时段
-        resp = await client.put("/api/v1/adjustments/time-slot", json={
-            "exam_id": exam2.id,
-            "new_time_slot_id": sample_time_slots[0].id,
-            "reason": "测试冲突",
-        })
-        # 响应取决于业务逻辑，但不应 500
-        assert resp.status_code in [200, 400, 409]
+    async def test_invalid_slot(self, client, db_session, plan):
+        await rejected(
+            client,
+            db_session,
+            "adjustments/move-exam-time",
+            status=404,
+            exam_id=plan["exams"][0]["exam_id"],
+            new_time_slot_id=99999,
+        )
 
-    async def test_adjust_time_slot_invalid(self, client, db_session, sample_courses, sample_time_slots):
-        """测试调至不存在时段"""
-        exam = await create_test_exam(db_session, sample_courses[0], sample_time_slots[0])
-
-        resp = await client.put("/api/v1/adjustments/time-slot", json={
-            "exam_id": exam.id,
+    @pytest.mark.parametrize("invalid", ["missing", "spaces", "revision"])
+    async def test_requires_reason_and_revision(self, client, plan, invalid):
+        exam = plan["exams"][0]
+        body = {
+            "exam_id": exam["exam_id"],
             "new_time_slot_id": 99999,
-            "reason": "无效时段",
-        })
-        assert resp.status_code in [400, 404]
+            "expected_revision": 1,
+            "reason": "调班",
+        }
+        if invalid == "spaces":
+            body["reason"] = "   "
+        else:
+            body.pop("reason" if invalid == "missing" else "expected_revision")
+        resp = await client.post("/api/adjustments/move-exam-time", json=body)
+        assert resp.status_code == 422
+        assert resp.json()["detail"][0]["loc"][-1] == (
+            "expected_revision" if invalid == "revision" else "reason"
+        )
 
-    async def test_adjust_time_slot_missing_reason(self, client, db_session, sample_courses, sample_time_slots):
-        """测试调时段缺少原因"""
-        exam = await create_test_exam(db_session, sample_courses[0], sample_time_slots[0])
-
-        resp = await client.put("/api/v1/adjustments/time-slot", json={
-            "exam_id": exam.id,
-            "new_time_slot_id": sample_time_slots[1].id,
-        })
-        # 缺少原因可能导致 422 或 400
-        assert resp.status_code in [200, 400, 422]
-
-
-# ============================================================
-# 换教室测试
-# ============================================================
+    async def test_audit_log(self, client, db_session, plan):
+        change = await edit(
+            client,
+            "adjustments/move-exam-time",
+            exam_id=plan["exams"][0]["exam_id"],
+            new_time_slot_id=await slot(db_session, "T3"),
+        )
+        log = await db_session.scalar(
+            select(AuditLog).where(AuditLog.action == "adjust:move_exam_time")
+        )
+        assert log.entity_type == "schedule_version"
+        assert log.entity_id == change["version_id"]
+        assert log.operator == "test-admin"
+        assert log.reason == "紧急调班"
+        assert log.created_at
+        assert json.loads(log.old_value) == {
+            "version_id": change["parent_version_id"],
+            "revision": 1,
+            "period_id": change["period_id"],
+        }
+        assert json.loads(log.new_value) == {
+            "version_id": change["version_id"],
+            "revision": 2,
+            "period_id": change["period_id"],
+        }
 
 
 class TestAdjustClassroom:
-    """换教室测试"""
+    async def test_change_and_undo_restore_fixed_posts(self, client, db_session, plan):
+        exam = plan["exams"][0]
+        old = exam["classrooms"][0]["classroom_id"]
+        new = await free_room(db_session, exam)
+        change = await edit(
+            client,
+            "adjustments/change-classroom",
+            exam_id=exam["exam_id"],
+            old_classroom_id=old,
+            new_classroom_id=new,
+        )
 
-    async def test_adjust_classroom_success(self, client, db_session, sample_courses,
-                                             sample_time_slots, sample_classrooms):
-        """测试换教室成功"""
-        exam = await create_test_exam(db_session, sample_courses[0], sample_time_slots[0])
-        ec = await create_test_exam_classroom(db_session, exam, sample_classrooms[0], 40)
+        async def check_projection(expected):
+            assert (
+                await db_session.scalar(
+                    select(ExamClassroom.classroom_id).where(
+                        ExamClassroom.exam_id == exam["exam_id"]
+                    )
+                )
+                == expected
+            )
+            fixed = await db_session.scalars(
+                select(ExamTeacher.classroom_id).where(
+                    ExamTeacher.exam_id == exam["exam_id"],
+                    ExamTeacher.role == ExamTeacherRole.FIXED,
+                )
+            )
+            assert fixed.all() == [expected, expected]
 
-        resp = await client.put("/api/v1/adjustments/classroom", json={
-            "exam_id": exam.id,
-            "exam_classroom_id": ec.id,
-            "new_classroom_id": sample_classrooms[1].id,
-            "reason": "教室不够",
-        })
-        assert resp.status_code in [200, 400, 404]
+        await check_projection(new)
+        await confirm_undo(client, change, plan)
+        await check_projection(old)
 
-    async def test_adjust_classroom_capacity_insufficient(self, client, db_session,
-                                                           sample_courses, sample_time_slots,
-                                                           sample_classrooms):
-        """测试换到容量不足的教室"""
-        exam = await create_test_exam(db_session, sample_courses[0], sample_time_slots[0])
-        # 找一个大容量教室和一个小容量教室
-        large_room = max(sample_classrooms, key=lambda r: r.capacity)
-        small_room = min(sample_classrooms, key=lambda r: r.capacity)
+    @pytest.mark.parametrize("capacity,error", [(10, "容量不足"), (80, "停用")])
+    async def test_unavailable(self, client, db_session, plan, capacity, error):
+        exam = plan["exams"][0]
+        new = await db_session.scalar(select(Classroom.id).where(Classroom.capacity == capacity))
+        reason = await rejected(
+            client,
+            db_session,
+            "adjustments/change-classroom",
+            exam_id=exam["exam_id"],
+            old_classroom_id=exam["classrooms"][0]["classroom_id"],
+            new_classroom_id=new,
+        )
+        assert error in reason
 
-        ec = await create_test_exam_classroom(db_session, exam, large_room,
-                                                total_students=large_room.capacity)
+    async def test_occupied(self, client, db_session, sample_time_slots):
+        a, b = (await publish(client, db_session, parallel=True))["exams"]
+        reason = await rejected(
+            client,
+            db_session,
+            "adjustments/change-classroom",
+            exam_id=a["exam_id"],
+            old_classroom_id=a["classrooms"][0]["classroom_id"],
+            new_classroom_id=b["classrooms"][0]["classroom_id"],
+        )
+        assert "HC-15" in reason
 
-        resp = await client.put("/api/v1/adjustments/classroom", json={
-            "exam_id": exam.id,
-            "exam_classroom_id": ec.id,
-            "new_classroom_id": small_room.id,
-            "reason": "容量测试",
-        })
-        # 容量不足应被拒绝
-        assert resp.status_code in [200, 400]
-
-    async def test_adjust_classroom_max_classes(self, client, db_session,
-                                                 sample_courses, sample_time_slots,
-                                                 sample_classrooms):
-        """测试教室最多2个班级 (HC-03)"""
-        exam = await create_test_exam(db_session, sample_courses[0], sample_time_slots[0])
-        ec = await create_test_exam_classroom(db_session, exam, sample_classrooms[0], 40)
-
-        resp = await client.put("/api/v1/adjustments/classroom", json={
-            "exam_id": exam.id,
-            "exam_classroom_id": ec.id,
-            "new_classroom_id": sample_classrooms[0].id,
-            "reason": "同教室测试",
-        })
-        assert resp.status_code in [200, 400]
-
-
-# ============================================================
-# 换教师测试
-# ============================================================
+    async def test_lock_rejects_move_and_change_room_until_unlocked(self, client, db_session, plan):
+        exam = plan["exams"][0]
+        eid = exam["exam_id"]
+        await edit(client, "adjustments/set-lock", exam_id=eid, is_locked=True)
+        assert await db_session.scalar(select(Exam.is_locked).where(Exam.id == eid)) is True
+        args = dict(
+            exam_id=eid,
+            old_classroom_id=exam["classrooms"][0]["classroom_id"],
+            new_classroom_id=await free_room(db_session, exam),
+        )
+        room = await rejected(
+            client, db_session, "adjustments/change-classroom", revision=2, **args
+        )
+        moved = await rejected(
+            client,
+            db_session,
+            "adjustments/move-exam-time",
+            revision=2,
+            exam_id=eid,
+            new_time_slot_id=await slot(db_session, "T3"),
+        )
+        assert "锁定" in room and "锁定" in moved
+        await edit(client, "adjustments/set-lock", revision=2, exam_id=eid, is_locked=False)
+        assert await db_session.scalar(select(Exam.is_locked).where(Exam.id == eid)) is False
+        await edit(client, "adjustments/change-classroom", revision=3, **args)
 
 
 class TestAdjustTeacher:
-    """换教师测试"""
+    @pytest.mark.parametrize("path", ["teacher-transfer", "change-teacher"])
+    async def test_exact_limit_and_undo_restore_counts(self, client, db_session, plan, path):
+        exam = plan["exams"][0]
+        source = team(exam)[0]
+        target = await substitute(db_session, part_time=True)
+        before = await loads(db_session)
+        if path == "teacher-transfer":
+            fields = dict(from_teacher_id=source, to_teacher_id=target)
+        else:
+            fields = dict(old_teacher_id=source, new_teacher_id=target)
+        change = await edit(client, f"adjustments/{path}", exam_id=exam["exam_id"], **fields)
+        assert "兼职" in change["warnings"][0]
+        after = await loads(db_session)
+        assert (after[source], after[target]) == (0, 1)
+        assert team((await snapshot(client, change["version_id"]))["exams"][0]) == [
+            target,
+            team(exam)[1],
+        ]
+        await confirm_undo(client, change, plan)
+        assert await loads(db_session) == before
 
-    async def test_swap_teachers_success(self, client, db_session, sample_courses,
-                                          sample_time_slots, sample_teachers):
-        """测试交换教师成功"""
-        exam1 = await create_test_exam(db_session, sample_courses[0], sample_time_slots[0])
-        exam2 = await create_test_exam(db_session, sample_courses[1], sample_time_slots[1])
-
-        et1 = await create_test_exam_teacher(db_session, exam1, sample_teachers[0],
-                                              ExamTeacherRole.FIXED, sample_classrooms[0].id)
-        et2 = await create_test_exam_teacher(db_session, exam2, sample_teachers[1],
-                                              ExamTeacherRole.FIXED, sample_classrooms[1].id)
-
-        resp = await client.put("/api/v1/adjustments/teachers/swap", json={
-            "teacher_1_exam_teacher_id": et1.id,
-            "teacher_2_exam_teacher_id": et2.id,
-            "reason": "交换监考",
-        })
-        assert resp.status_code in [200, 400, 404]
-
-    async def test_swap_teachers_type_change(self, client, db_session, sample_courses,
-                                              sample_time_slots, sample_teachers):
-        """测试交换教师导致类型变更"""
-        exam1 = await create_test_exam(db_session, sample_courses[0], sample_time_slots[0])
-        exam2 = await create_test_exam(db_session, sample_courses[1], sample_time_slots[1])
-
-        # 专任教师和兼职教师交换
-        ft_teacher = next(t for t in sample_teachers if t.teacher_type == TeacherType.FULL_TIME)
-        pt_teacher = next(t for t in sample_teachers if t.teacher_type == TeacherType.PART_TIME)
-
-        et1 = await create_test_exam_teacher(db_session, exam1, ft_teacher,
-                                              ExamTeacherRole.FIXED, sample_classrooms[0].id)
-        et2 = await create_test_exam_teacher(db_session, exam2, pt_teacher,
-                                              ExamTeacherRole.FIXED, sample_classrooms[1].id)
-
-        resp = await client.put("/api/v1/adjustments/teachers/swap", json={
-            "teacher_1_exam_teacher_id": et1.id,
-            "teacher_2_exam_teacher_id": et2.id,
-            "reason": "类型变更测试",
-        })
-        assert resp.status_code in [200, 400]
-
-    async def test_transfer_teacher_success(self, client, db_session, sample_courses,
-                                             sample_time_slots, sample_teachers, sample_classrooms):
-        """测试转移教师成功"""
-        exam1 = await create_test_exam(db_session, sample_courses[0], sample_time_slots[0])
-        exam2 = await create_test_exam(db_session, sample_courses[1], sample_time_slots[1])
-
-        et = await create_test_exam_teacher(db_session, exam1, sample_teachers[0],
-                                             ExamTeacherRole.FIXED, sample_classrooms[0].id)
-
-        resp = await client.put("/api/v1/adjustments/teachers/transfer", json={
-            "from_exam_teacher_id": et.id,
-            "to_exam_id": exam2.id,
-            "reason": "调剂",
-        })
-        assert resp.status_code in [200, 400, 404]
-
-    async def test_transfer_teacher_max_slots(self, client, db_session, sample_courses,
-                                               sample_time_slots, sample_teachers):
-        """测试转移教师时场次超限拦截"""
-        # 找一个 max_slots 很小的教师
-        small_teacher = Teacher(
-            name="小容量教师",
-            teacher_type=TeacherType.FULL_TIME,
-            max_slots=1,
-            current_slots=1,
+    async def test_transfer_max_slots(self, client, db_session, plan):
+        a, b = plan["exams"]
+        reason = await rejected(
+            client,
+            db_session,
+            "adjustments/teacher-transfer",
+            exam_id=a["exam_id"],
+            from_teacher_id=team(a)[0],
+            to_teacher_id=team(b)[0],
         )
-        db_session.add(small_teacher)
-        await db_session.flush()
+        assert "HC-05" in reason
 
-        exam1 = await create_test_exam(db_session, sample_courses[0], sample_time_slots[0])
-        exam2 = await create_test_exam(db_session, sample_courses[1], sample_time_slots[1])
+    async def test_swap(self, client, db_session, plan):
+        a, b = plan["exams"]
+        change = await edit(
+            client,
+            "adjustments/teacher-swap",
+            exam_a_id=a["exam_id"],
+            exam_b_id=b["exam_id"],
+            teacher_a_id=team(a)[0],
+            teacher_b_id=team(b)[0],
+        )
+        assert change["swapped_exams"] == [a["exam_id"], b["exam_id"]]
+        assert team((await snapshot(client, change["version_id"]))["exams"][1])[0] == team(a)[0]
+        await confirm_undo(client, change, plan)
 
-        et = await create_test_exam_teacher(db_session, exam1, sample_teachers[1],
-                                             ExamTeacherRole.FIXED, 1)
-
-        resp = await client.put("/api/v1/adjustments/teachers/transfer", json={
-            "from_exam_teacher_id": et.id,
-            "to_exam_id": exam2.id,
-            "reason": "超限测试",
-        })
-        assert resp.status_code in [200, 400]
-
-
-# ============================================================
-# 批量转交测试
-# ============================================================
+    async def test_swap_roles_applies_to_entire_half_day(self, client, db_session, plan):
+        a, b = plan["exams"]
+        source, target = team(a)[0], team(b, "patrol")[0]
+        change = await edit(
+            client,
+            "adjustments/teacher-swap",
+            exam_a_id=a["exam_id"],
+            exam_b_id=b["exam_id"],
+            teacher_a_id=source,
+            teacher_b_id=target,
+        )
+        assert any("监考类型变更" in warning for warning in change["warnings"])
+        changed = await snapshot(client, change["version_id"])
+        assert target in team(changed["exams"][0])
+        assert all(source in team(exam, "patrol") for exam in changed["exams"])
+        assert all(source in patrol["teacher_ids"] for patrol in changed["patrol_teachers"])
+        await confirm_undo(client, change, plan)
 
 
 class TestBatchTransfer:
-    """批量转交测试"""
+    async def test_batch_all_and_exact_undo(self, client, db_session, sample_time_slots):
+        plan = await publish(client, db_session, limit=2)
+        source = await substitute(db_session)
+        for revision, exam in enumerate(plan["exams"], 1):
+            previous = await edit(
+                client,
+                "transfer/transfer",
+                revision=revision,
+                exam_id=exam["exam_id"],
+                from_teacher_id=team(exam)[0],
+                to_teacher_id=source,
+            )
+        prior = await snapshot(client, previous["version_id"])
+        target = await substitute(db_session)
+        change = await edit(
+            client,
+            "adjustments/teacher-batch-transfer",
+            revision=3,
+            from_teacher_id=source,
+            to_teacher_id=target,
+        )
+        assert change["transferred_count"] == 2
+        assert set(change["exam_ids"]) == {e["exam_id"] for e in plan["exams"]}
+        counts = await loads(db_session)
+        assert (counts[source], counts[target]) == (0, 2)
+        await confirm_undo(client, change, prior)
+        counts = await loads(db_session)
+        assert (counts[source], counts[target]) == (2, 0)
 
-    async def test_batch_transfer_success(self, client):
-        """测试批量转交成功"""
-        resp = await client.put("/api/v1/adjustments/teachers/batch-transfer", json={
-            "exam_teacher_ids": [1, 2, 3],
-            "target_teacher_id": 4,
-            "reason": "批量转交",
-        })
-        assert resp.status_code in [200, 400, 404]
+    async def test_insufficient_capacity(self, client, db_session, plan):
+        a, b = plan["exams"]
+        reason = await rejected(
+            client,
+            db_session,
+            "adjustments/teacher-batch-transfer",
+            from_teacher_id=team(a)[0],
+            to_teacher_id=team(b)[0],
+        )
+        assert "HC-05" in reason
 
-    async def test_batch_transfer_insufficient_capacity(self, client, db_session):
-        """测试接收方场次不足拒绝批量转交"""
-        # 创建 max_slots=0 的教师
-        target = Teacher(name="满负荷", teacher_type=TeacherType.FULL_TIME,
-                         max_slots=0, current_slots=0)
-        db_session.add(target)
-        await db_session.flush()
+    async def test_no_assignments(self, client, db_session, plan):
+        source = await substitute(db_session)
+        detail = await rejected(
+            client,
+            db_session,
+            "adjustments/teacher-batch-transfer",
+            from_teacher_id=source,
+            to_teacher_id=team(plan["exams"][0])[0],
+        )
+        assert "没有监考安排" in detail
 
-        resp = await client.put("/api/v1/adjustments/teachers/batch-transfer", json={
-            "exam_teacher_ids": [1, 2],
-            "target_teacher_id": target.id,
-            "reason": "容量不足测试",
-        })
-        # 应返回 400 或成功但有警告
-        assert resp.status_code in [200, 400]
+    async def test_conflict(self, client, db_session, sample_time_slots):
+        a, b = (await publish(client, db_session, parallel=True, limit=2))["exams"]
+        reason = await rejected(
+            client,
+            db_session,
+            "transfer/batch",
+            from_teacher_id=team(a)[0],
+            to_teacher_id=team(b)[0],
+        )
+        assert "HC-17" in reason
 
-    async def test_batch_transfer_empty(self, client):
-        """测试空批量转交"""
-        resp = await client.put("/api/v1/adjustments/teachers/batch-transfer", json={
-            "exam_teacher_ids": [],
-            "target_teacher_id": 1,
-            "reason": "空转交",
-        })
-        assert resp.status_code in [200, 400]
-
-
-# ============================================================
-# 重排流动监考测试
-# ============================================================
+    async def test_reject_partial_set(self, client, db_session, plan):
+        a, b = plan["exams"]
+        target = await substitute(db_session)
+        reason = await rejected(
+            client,
+            db_session,
+            "transfer/batch",
+            from_teacher_id=team(a)[0],
+            to_teacher_id=target,
+            exam_ids=[a["exam_id"], b["exam_id"]],
+        )
+        assert "全部指定考试" in reason
+        reason = await rejected(
+            client,
+            db_session,
+            "transfer/batch",
+            from_teacher_id=team(a, "patrol")[0],
+            to_teacher_id=target,
+            exam_ids=[a["exam_id"]],
+        )
+        assert "巡考按半天" in reason
 
 
 class TestReassignPatrol:
-    """重排流动监考测试"""
+    async def test_no_substitutes_preserves_original_roster(
+        self, client, db_session, sample_time_slots
+    ):
+        full = await publish(client, db_session, teacher_count=6)
+        first = full["exams"][0]
+        redo = await rejected(
+            client, db_session, "adjustments/redo-patrol", time_slot_id=first["time_slot_id"]
+        )
+        assert "没有可替换的巡考教师" in redo
+        moved = await rejected(
+            client,
+            db_session,
+            "adjustments/move-exam-time",
+            exam_id=first["exam_id"],
+            new_time_slot_id=await slot(db_session, "T3"),
+        )
+        assert "仅有 0 名" in moved
 
-    async def test_reassign_patrol(self, client, db_session, sample_time_slots, sample_teachers):
-        """测试重排流动监考"""
-        resp = await client.put("/api/v1/adjustments/teachers/reassign-patrol", json={
-            "time_slot_id": sample_time_slots[0].id,
-            "reason": "重排流动监考",
-        })
-        assert resp.status_code in [200, 400]
+    async def test_batch_patrol_counts_one_duty_per_half_day(self, client, db_session, plan):
+        source = team(plan["exams"][0], "patrol")[0]
+        target = await substitute(db_session)
+        changed = await edit(client, "transfer/batch", from_teacher_id=source, to_teacher_id=target)
+        assert changed["transferred_count"] == 1
+        assert set(changed["exam_ids"]) == {e["exam_id"] for e in plan["exams"]}
+        actual = set(await db_session.scalars(select(PatrolTeacher.teacher_id)))
+        assert target in actual and source not in actual
+        await confirm_undo(client, changed, plan)
 
-    async def test_reassign_patrol_invalid_slot(self, client):
-        """测试重排不存在的时段"""
-        resp = await client.put("/api/v1/adjustments/teachers/reassign-patrol", json={
-            "time_slot_id": 99999,
-            "reason": "无效时段",
-        })
-        assert resp.status_code in [400, 404]
+    async def test_redo_patrol_and_undo(self, client, db_session, plan):
+        first = plan["exams"][0]
+        counts = await loads(db_session)
+        change = await edit(client, "adjustments/redo-patrol", time_slot_id=first["time_slot_id"])
+        updated = await snapshot(client, change["version_id"])
+        replacements = change["patrol_teacher_ids"]
+        assert len(set(replacements)) == 2
+        assert set(replacements).isdisjoint(team(first, "patrol"))
+        for exam in updated["exams"]:
+            assert team(exam, "patrol") == replacements
+        assert all(p["teacher_ids"] == replacements for p in updated["patrol_teachers"])
+        assert set(await db_session.scalars(select(PatrolTeacher.teacher_id))) == set(replacements)
+        await confirm_undo(client, change, plan)
+        assert await loads(db_session) == counts
 
+    async def test_invalid_slot(self, client, db_session, plan):
+        await rejected(
+            client, db_session, "adjustments/redo-patrol", status=404, time_slot_id=99999
+        )
 
-# ============================================================
-# 撤销操作测试
-# ============================================================
+    async def test_transfer_patrol_acts_on_whole_duty(self, client, db_session, plan):
+        a, b = plan["exams"]
+        source = team(a, "patrol")[0]
+        target = await substitute(db_session)
+        change = await edit(
+            client,
+            "adjustments/change-teacher",
+            exam_id=a["exam_id"],
+            old_teacher_id=source,
+            new_teacher_id=target,
+            role="patrol",
+        )
+        assert set(change["exam_ids"]) == {a["exam_id"], b["exam_id"]}
+        current = await loads(db_session)
+        assert (current[source], current[target]) == (0, 1)
+        actual = data(
+            await client.get(
+                "/api/adjustments/available-teachers", params={"time_slot_id": b["time_slot_id"]}
+            )
+        )
+        selected = next(t for t in actual["teachers"] if t["id"] == target)
+        assert selected["has_conflict"] is True and selected["current_slots"] == 1
+        assert actual["time_slot"]["slot_code"] == b["slot_code"]
+
+    async def test_locked_exam_prevents_patrol_change_from_other_slot(
+        self, client, db_session, plan
+    ):
+        first, second = plan["exams"]
+        await edit(client, "adjustments/set-lock", exam_id=first["exam_id"], is_locked=True)
+        reason = await rejected(
+            client,
+            db_session,
+            "adjustments/redo-patrol",
+            revision=2,
+            time_slot_id=second["time_slot_id"],
+        )
+        assert "锁定" in reason
 
 
 class TestUndo:
-    """撤销操作测试"""
+    async def test_no_change_to_undo(self, client, db_session, plan):
+        await rejected(client, db_session, "adjustments/undo-last")
 
-    async def test_undo_success(self, client):
-        """测试撤销成功"""
-        resp = await client.post("/api/v1/adjustments/teachers/undo")
-        # 取决于是否有可撤销的操作
-        assert resp.status_code in [200, 400, 404]
-
-    async def test_undo_nothing(self, client):
-        """测试无可撤销操作"""
-        resp = await client.post("/api/v1/adjustments/teachers/undo")
-        # 首次撤销应该没有可撤销的内容
-        assert resp.status_code in [200, 400]
-
-
-# ============================================================
-# 审计日志记录验证
-# ============================================================
-
-
-class TestAuditLogRecording:
-    """审计日志记录验证"""
-
-    async def test_audit_log_created_on_adjust(self, client, db_session, sample_courses,
-                                                sample_time_slots, sample_audit_log):
-        """测试调剂操作后审计日志被记录"""
-        exam = await create_test_exam(db_session, sample_courses[0], sample_time_slots[0])
-
-        resp = await client.put("/api/v1/adjustments/time-slot", json={
-            "exam_id": exam.id,
-            "new_time_slot_id": sample_time_slots[1].id,
-            "reason": "审计日志测试",
-        })
-        # 检查审计日志
-        log_resp = await client.get("/api/v1/audit-logs")
-        assert log_resp.status_code == 200
-        logs = log_resp.json()
-        assert isinstance(logs, list)
-
-    async def test_audit_log_fields(self, client, sample_audit_log):
-        """测试审计日志字段完整性"""
-        resp = await client.get("/api/v1/audit-logs")
-        data = resp.json()
-        if data:
-            log = data[0]
-            assert "action" in log
-            assert "entity_type" in log
-            assert "entity_id" in log
-            assert "operator" in log
-            assert "created_at" in log
-
-
-# ============================================================
-# 已过期场次禁止调剂测试
-# ============================================================
-
-
-class TestExpiredSlotRestriction:
-    """已过期场次禁止调剂测试"""
-
-    async def test_cannot_adjust_past_exam(self, client, db_session, sample_courses, sample_time_slots):
-        """测试不能调整已过去的考试"""
-        # 创建一个标记为 locked 的考试
-        exam = await create_test_exam(db_session, sample_courses[0], sample_time_slots[0])
-        exam.is_locked = True
-        await db_session.flush()
-
-        resp = await client.put("/api/v1/adjustments/time-slot", json={
-            "exam_id": exam.id,
-            "new_time_slot_id": sample_time_slots[1].id,
-            "reason": "过期测试",
-        })
-        # 锁定状态应拒绝调整
-        assert resp.status_code in [200, 400, 403]
-
-    async def test_locked_exam_cannot_edit(self, client, db_session, sample_courses, sample_time_slots):
-        """测试锁定考试不能被编辑"""
-        exam = await create_test_exam(db_session, sample_courses[0], sample_time_slots[0])
-        exam.is_locked = True
-        await db_session.flush()
-
-        resp = await client.put("/api/v1/adjustments/classroom", json={
-            "exam_id": exam.id,
-            "exam_classroom_id": 1,
-            "new_classroom_id": 2,
-            "reason": "锁定测试",
-        })
-        assert resp.status_code in [200, 400, 403]
-
-
-# ============================================================
-# 硬约束校验测试
-# ============================================================
+    async def test_stale_or_wrong_operation_cannot_undo(self, client, db_session, plan):
+        exam = plan["exams"][0]
+        change = await edit(
+            client,
+            "adjustments/change-teacher",
+            exam_id=exam["exam_id"],
+            old_teacher_id=team(exam)[0],
+            new_teacher_id=await substitute(db_session),
+        )
+        undo = f"transfer/undo/{change['operation_id']}"
+        await rejected(client, db_session, undo, revision=1)
+        await rejected(client, db_session, "transfer/undo/99999", revision=2)
+        await rejected(
+            client,
+            db_session,
+            "adjustments/redo-patrol",
+            time_slot_id=exam["time_slot_id"],
+            revision=1,
+        )
+        result = data(await client.post(f"/api/{undo}?expected_revision=2"))
+        assert result["revision"] == 3
+        assert (await snapshot(client, result["version_id"]))["exams"] == plan["exams"]
+        await rejected(client, db_session, undo, revision=3)
+        history = data(
+            await client.get("/api/transfer/history", params={"period_id": result["period_id"]})
+        )
+        assert history["items"][0]["operation_id"] == change["operation_id"]
 
 
 class TestHardConstraints:
-    """硬约束校验测试"""
+    def test_hc03_max_two_classes_per_room(self):
+        assert validate_hc03_max_two_classes_per_room(2)[0] is True
+        assert validate_hc03_max_two_classes_per_room(3)[0] is False
 
-    async def test_hc03_max_two_classes_per_room(self, client, db_session, sample_courses,
-                                                  sample_time_slots, sample_classrooms):
-        """验证 HC-03：每个教室最多2个班级"""
-        exam = await create_test_exam(db_session, sample_courses[0], sample_time_slots[0])
-        ec = await create_test_exam_classroom(db_session, exam, sample_classrooms[0], 40)
+    def test_hc04_classroom_capacity(self):
+        assert validate_hc04_room_capacity(50, 50)[0] is True
+        assert validate_hc04_room_capacity(50, 51)[0] is False
 
-        # 尝试添加第3个班级应失败
-        ecc1 = ExamClassroomClass(exam_classroom_id=ec.id, class_id=1, student_count=20)
-        ecc2 = ExamClassroomClass(exam_classroom_id=ec.id, class_id=2, student_count=20)
-        ecc3 = ExamClassroomClass(exam_classroom_id=ec.id, class_id=3, student_count=20)
-        db_session.add_all([ecc1, ecc2, ecc3])
-        await db_session.flush()
+    def test_hc05_teacher_max_slots(self):
+        assert validate_hc05_teacher_max_slots(4, 4)[0] is True
+        assert validate_hc05_teacher_max_slots(4, 5)[0] is False
 
-        # 业务逻辑应限制最多2个班级
-        count = len([ecc1, ecc2, ecc3])
-        assert count <= 3  # 数据层面的限制
-
-    async def test_hc04_classroom_capacity(self, client, db_session, sample_courses,
-                                            sample_time_slots, sample_classrooms):
-        """验证 HC-04：人数不超过容量"""
-        small_room = min(sample_classrooms, key=lambda r: r.capacity)
-        exam = await create_test_exam(db_session, sample_courses[0], sample_time_slots[0])
-
-        ec = ExamClassroom(
-            exam_id=exam.id,
-            classroom_id=small_room.id,
-            total_students=small_room.capacity + 10,  # 超过容量
-        )
-        db_session.add(ec)
-        await db_session.flush()
-
-        # 数据库层允许，但业务层应校验
-        assert ec.total_students > small_room.capacity
-
-    async def test_hc05_teacher_max_slots(self, db_session, sample_teachers):
-        """验证 HC-05：教师场次不超过上限"""
-        teacher = sample_teachers[0]
-        assert teacher.max_slots >= 0
-        # 业务逻辑应确保 assigned <= max_slots
-        assert teacher.current_slots <= teacher.max_slots
-
-    async def test_hc06_patrol_three_teachers(self, db_session, sample_time_slots, sample_teachers):
-        """验证 HC-06：流动监考恰好3名"""
-        pt1 = PatrolTeacher(time_slot_id=sample_time_slots[0].id, teacher_id=sample_teachers[0].id)
-        pt2 = PatrolTeacher(time_slot_id=sample_time_slots[0].id, teacher_id=sample_teachers[1].id)
-        pt3 = PatrolTeacher(time_slot_id=sample_time_slots[0].id, teacher_id=sample_teachers[2].id)
-        db_session.add_all([pt1, pt2, pt3])
-        await db_session.flush()
-
-        # 验证恰好3名
-        from sqlalchemy import select, func
-        from app.models.patrol_teacher import PatrolTeacher
-        result = await db_session.execute(
-            select(func.count(PatrolTeacher.id)).where(
-                PatrolTeacher.time_slot_id == sample_time_slots[0].id
-            )
-        )
-        count = result.scalar()
-        assert count == 3
+    def test_hc06_legacy_patrol_validator(self):
+        """现有独立校验器固定要求 3 名，排考引擎另有可配置规则。"""
+        assert validate_hc06_patrol_teacher_count(3)[0] is True
+        assert validate_hc06_patrol_teacher_count(2)[0] is False
+        assert validate_hc06_patrol_teacher_count(4)[0] is False

@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.base import Base
+from app.services.data_guard import guard_delete
 
 ModelType = TypeVar("ModelType", bound=Base)
 CreateSchemaType = TypeVar("CreateSchemaType", bound=BaseModel)
@@ -90,6 +91,7 @@ class CRUDBase(Generic[ModelType, CreateSchemaType, UpdateSchemaType]):
     async def delete(self, db: AsyncSession, *, id: int) -> ModelType:
         """删除记录"""
         obj = await self.get_or_404(db, id)
+        await guard_delete(db, self.model, [id])
         await db.delete(obj)
         await db.commit()
         return obj

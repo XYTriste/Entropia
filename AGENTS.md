@@ -30,7 +30,7 @@
 | 配置管理 | Pydantic Settings | 2.2.1 |
 | 测试框架 | pytest + pytest-asyncio + httpx | — |
 | 测试数据 | factory-boy | 3.3.0 |
-| 前端 | HTML5 + Tailwind CSS + Vanilla JS | 无构建步骤 |
+| 前端 | React + Vite 与原生 JS | `app_react` 需构建，`app/static` 直接提供静态文件 |
 | 反向代理 | Nginx | Alpine |
 | 容器化 | Docker + docker-compose | — |
 | Excel 处理 | openpyxl | 3.1.2 |
@@ -87,13 +87,15 @@ exam-scheduler/
 │   │   └── __init__.py           # 集中导出所有 router
 │   ├── engine/                   # OR-Tools 排考核心
 │   │   ├── scheduler.py          # 主求解器入口
-│   │   ├── constraints.py        # 硬约束定义
+│   │   ├── placement.py          # 时段试排与占用登记
+│   │   ├── staffing.py           # 固定监考与巡考联合求解
+│   │   ├── validation.py         # 独立校验最终明细
+│   │   ├── constraints.py        # 旧版 CP-SAT 约束组件
 │   │   ├── objectives.py         # 软约束/优化目标
 │   │   ├── classroom_alloc.py    # 教室分配（支持班级拆分）
 │   │   ├── teacher_alloc.py      # 教师分配（固定+流动监考）
 │   │   ├── ab_split.py           # AB 卷分组算法
-│   │   ├── models.py             # 引擎内部数据结构
-│   │   └── test_integration.py   # 引擎集成测试
+│   │   └── models.py             # 引擎内部数据结构
 │   ├── services/                 # 业务逻辑层
 │   │   ├── import_service.py     # Excel/CSV 导入
 │   │   ├── export_service.py     # Excel/JSON/SQL 导出
@@ -140,16 +142,17 @@ exam-scheduler/
 
 ## 五、环境变量
 
-所有环境变量均以 `SCHEDULER_` 为前缀，通过 `.env` 文件加载。
+应用与迁移脚本共用 `app/db_url.py`。进程显式指定主机或 URL 时使用进程配置，其余情况读取项目 `.env`。
 
 **关键变量：**
 
 | 变量名 | 说明 |
 |--------|------|
+| `SCHEDULER_DATABASE_HOST`、`SCHEDULER_DATABASE_PORT` | 配合 `POSTGRES_USER`、`POSTGRES_PASSWORD`、`POSTGRES_DB` 使用。有主机时优先于 URL |
 | `SCHEDULER_DATABASE_URL` | 异步 PostgreSQL 连接（`postgresql+asyncpg://`） |
 | `SCHEDULER_DATABASE_SYNC_URL` | 同步 PostgreSQL 连接（`postgresql://`），用于 Alembic 和脚本 |
-| `SCHEDULER_SECRET_KEY` | JWT 签名密钥（生产环境必须修改） |
-| `SCHEDULER_MAX_SOLVE_TIME` | 排考引擎最大求解时间（秒，默认 300） |
+| `SCHEDULER_ACCOUNTS` | 个人账号、角色与随机访问码摘要，见 [账号指南](docs/access-control.md) |
+| `SCHEDULER_SECRET_KEY` | 保留配置，不能用于登录 |
 | `SCHEDULER_DEBUG` | 调试模式（生产环境必须设为 `false`） |
 
 **注意**：`docker-compose.yml` 内部使用服务名 `db` 作为主机名，而非 `localhost`。`.env.example` 中同时提供了宿主机和容器内两种配置示例。
@@ -161,14 +164,15 @@ exam-scheduler/
 ### 6.1 Docker 方式（推荐）
 
 ```bash
-# 复制环境变量
-cp .env.example .env
+# 仅首次配置时复制环境变量
+test -f .env || cp .env.example .env
 # 按需编辑 .env，尤其是数据库密码和 SECRET_KEY
 
 # 启动全部服务
 docker-compose up -d
 
-# 初始化数据库（创建表 + 20 个标准时段）
+# 新库检查和初始化。已有数据库请先核对 docs/migrations.md 并在恢复副本演练。
+docker-compose exec api python scripts/init_db.py --check
 docker-compose exec api python scripts/init_db.py
 
 # 生成测试数据（可选）
@@ -186,11 +190,11 @@ python -m venv .venv
 .venv\Scripts\activate          # Windows
 # source .venv/bin/activate     # Linux/Mac
 
-pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
 
 # 创建 PostgreSQL 数据库和用户
 # 配置 .env
-alembic upgrade head
+python scripts/init_db.py --check
 python scripts/init_db.py
 
 # 开发模式（热重载）
@@ -219,8 +223,8 @@ make clean       # 停止并清理容器和卷
 - **ORM**：SQLAlchemy 2.0，采用 `declarative_base()` 定义模型。
 - **异步引擎**：`create_async_engine` + `AsyncSession`，用于 FastAPI 请求处理。
 - **同步引擎**：`create_engine` + `NullPool`，用于 Alembic 迁移和后台脚本。
-- **迁移工具**：Alembic，`migrations/env.py` 从 `app.config.get_settings()` 读取 `DATABASE_SYNC_URL`。
-- **初始化脚本**：`scripts/init_db.py` 在应用模型不可用时回退到原始 SQL。
+- **迁移工具**：Alembic，`migrations/env.py` 使用 `app.db_url.database_url()` 解析同步连接。
+- **初始化脚本**：`scripts/init_db.py` 执行 Alembic 升级并补齐缺失模板。无版本旧库需按 [迁移指南](docs/migrations.md) 显式接管。
 
 **核心表清单：**
 
@@ -238,7 +242,8 @@ make clean       # 停止并清理容器和卷
 | `exam_classroom_classes` | 考试-教室-班级关联（记录每个教室里的班级及人数） |
 | `exam_teachers` | 考试-教师关联（固定监考） |
 | `patrol_teachers` | 流动监考（按时段分配） |
-| `schedule_versions` | 排考版本（快照 JSON，草稿/已发布/已归档） |
+| `exam_periods` | 考试批次、当前版本指针和修订号 |
+| `schedule_versions` | 排考版本、父版本、输入、明细和校验快照 |
 | `audit_logs` | 审计日志（当前各路由未显式写入，表为空） |
 
 ---
@@ -252,31 +257,18 @@ make clean       # 停止并清理容器和卷
 1. **数据加载**：从数据库读取教师、教室、课程、班级、学生、时段。
 2. **AB 卷分组**：`ab_split.py` 使用动态规划最小化两组人数差，班级不可拆分。
 3. **公共课排考**：按教务处指定的 `dept_assigned_date` + `dept_assigned_time_slot_id` 确定性分配。
-4. **专业课排考**：贪心 + 约束传播填充空闲时段（支持多周时段）。
-5. **教室分配**：`classroom_alloc.py` 根据人数智能匹配教室容量，支持班级拆分到多个教室（极端情况支持拆到 3 个教室）。
-6. **教师分配**：`teacher_alloc.py` 每考场分配 2 名固定监考（优先专任教师），每时段分配 3 名流动监考。
-7. **结果持久化**：生成快照 JSON 保存到 `schedule_versions` 表，需调用 `/apply/{id}` 才写入 `exams` 等表。
+4. **专业课排考** 按真实日期与节次试排，避开公共课、班级和已知学生占用。AB 两卷一次落位。
+5. **教室分配** 按实际余座安排，每班最多三间教室，每间最多两个班。
+6. **教师分配** `staffing.py` 按每室需求联合分配固定岗和同半天巡考。
+7. **结果校验** `validation.py` 复核原始输入和最终明细。自动排考保存草稿和校验报告，正式切换和调整由 `versioning.py` 执行。
 
-### 8.2 硬约束（不可违反）
+### 8.2 硬约束
 
-- 同一学生在同一时段只能参加一门考试。
-- 同一教室在同一时段只能安排一场考试。
-- 同一教师在同一时段只能监考一场考试。
-- 每场考试人数不能超过教室容量。
-- 每位教师监考场次不超过其最大值。
-- 只能在预定义的可用时段内排考。
-- 同一门课程在同一时段只能安排一场。
-- AB 卷必须正确交替分配。
-- 同一教室最多来自 2 个不同班级（混班约束）。
+逐课核对班级人数和卷别、AB 同日连排、公共课指定时段、资源占用、逐室容量与监考、巡考覆盖、个人场次与启用的出勤天数上限。规则与回归入口见[排考逻辑](docs/scheduling-logic.md)。
 
-### 8.3 软约束（优化目标）
+### 8.3 软约束
 
-- 教室匹配（容量接近考试人数）
-- 教师负荷均衡
-- 同一学生的多门考试时间分散
-- 大人数考试优先使用阶梯教室
-- 同专业考试尽量安排在同一时段
-- 优先安排上午时段
+AB 人数尽量平衡、可选同专业集中，整班优先。岗位分配偏好专任固定、兼职巡考、均衡同类教师工作量及集中出勤。
 
 ---
 
@@ -293,7 +285,7 @@ make clean       # 停止并清理容器和卷
 
 ```bash
 # Docker 环境
-docker-compose exec api pytest tests/ -v
+make test
 
 # 本地环境
 pytest tests/ -v
@@ -301,10 +293,14 @@ pytest tests/ --cov=app --cov-report=term-missing
 pytest tests/ --cov=app --cov-report=html   # 报告在 htmlcov/index.html
 ```
 
+默认测试不需要部署数据库。设置 `SCHEDULER_TEST_POSTGRES_URL` 仅用于单独的 PostgreSQL 测试库。已知缺陷采用严格 `xfail` 标记，使用 `python -m pytest --runxfail` 复现。
+
 ### 9.3 测试模块
 
 | 文件 | 说明 |
 |------|------|
+| `test_database_config.py`、`test_migrations.py` | 配置隔离、空库与旧库升级 |
+| `test_scheduler_constraints.py`、`test_engine_integration.py` | 排考业务约束与集成 |
 | `test_scheduler.py` | 排考引擎单元测试与集成测试 |
 | `test_api.py` | API 端点集成测试 |
 | `test_import.py` | Excel/CSV 导入功能测试 |
@@ -348,7 +344,7 @@ Makefile 中已封装：`make lint` 和 `make format`。
 
 ### 11.1 Docker 安全
 
-- Dockerfile 使用多阶段构建（builder + runtime），减小最终镜像体积。
+- Dockerfile 使用多阶段构建（builder、test、runtime），减小最终镜像体积。
 - runtime 阶段创建非 root 用户 `scheduler` 运行应用。
 - 安装最小系统依赖（`libgomp1`、`curl`）。
 - 健康检查：`curl -f http://localhost:8000/api/health`，连续 3 次失败标记为 unhealthy。
@@ -368,11 +364,11 @@ Makefile 中已封装：`make lint` 和 `make format`。
 
 ## 十二、已知问题与注意事项
 
-1. **审计日志为空**：`audit_logs` 表存在，但当前各路由未在增删改操作中显式写入审计记录（P2 待优化项）。
+1. **操作追踪**　业务路由统一鉴权。写入和导出操作关联账号，其他访问结果记入服务日志。
 2. **前端中文乱码**：部分接口返回中文偶尔出现乱码（控制台正常），可能与编码配置有关。
 3. **排考同步执行**：当前排考引擎在请求线程中同步运行，大数量级时应改为后台 Celery 任务（P3 待优化）。
-4. **排考结果必须先应用**：自动排考生成的是 `schedule_versions` 草稿，必须调用 **"应用此排考结果"**（`/api/scheduler/apply/{id}`）才会将数据写入 `exams` / `exam_classrooms` / `exam_teachers` / `patrol_teachers` 表。否则排考结果页面和导出 Excel 将为空。
-5. **时段数据是前置条件**：`time_slots` 表必须有 20 条模板数据（`exam_date IS NULL`，周一到周五每天 4 场）。排考前需根据起始日期生成具体考试时段（调用 `POST /api/time-slots/generate`）。如果模板被误删，可通过前端 "导入导出" 页面重置，或调用 `POST /api/import-export/init-time-slots`。
+4. **版本保护**　新版本通过管理员端点切换，调整、撤销和回滚都需在同一事务复核。没有批次指针的旧考表保持只读。
+5. **时段数据是前置条件**：`time_slots` 表必须有 20 条模板数据（`exam_date IS NULL`，周一到周五每天 4 场）。排考前需根据起始日期生成具体考试时段（调用 `POST /api/time-slots/generate`）。模板缺失时按迁移指南核对备份并用初始化脚本补齐，网页只能补齐缺失模板，已有日期时段或版本时会拒绝补齐。
 6. **CONTEXT.md 与 PROGRESS.md**：这两个文件是前一轮会话留下的上下文备忘录，记录了特定 bug 的修复过程和数据库实际数据。修改排考引擎前应优先阅读 `CONTEXT.md`。
 
 ---

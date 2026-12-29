@@ -5,7 +5,6 @@
 """
 
 from datetime import datetime, time
-from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select, func, text
@@ -13,11 +12,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.models.audit_log import AuditLog
+from app.models.schedule_version import ScheduleVersion
 
 router = APIRouter()
 
 # 操作类型中文映射
 ACTION_DISPLAY_MAP = {
+    "api_write": "接口写入",
+    "publish": "发布排考版本",
+    "rollback": "回滚排考版本",
+    "undo": "撤销最近调整",
+    "adjust:lock": "变更考试锁定状态",
+    "adjust:move_exam_time": "调整时段",
+    "adjust:change_classroom": "更换考场",
+    "adjust:change_teacher": "更换监考",
+    "adjust:redo_patrol": "重排巡考",
+    "adjust:teacher_swap": "交换监考",
+    "adjust:teacher_transfer": "转移监考",
+    "adjust:teacher_batch_transfer": "批量转交监考",
     "teacher_transfer": "教师调剂",
     "change_teacher": "教师变更",
     "adjust_patrol": "监考调整",
@@ -36,6 +48,11 @@ ACTION_DISPLAY_MAP = {
 async def get_entity_name(db: AsyncSession, entity_type: str, entity_id: int) -> str:
     """根据实体类型和ID获取实体名称"""
     try:
+        if entity_type == "schedule_version":
+            number = await db.scalar(select(ScheduleVersion.version_no).where(ScheduleVersion.id == entity_id))
+            return f"排考版本 {number}" if number else f"排考版本 #{entity_id}"
+        if entity_type == "api":
+            return f"接口操作 #{entity_id}" if entity_id else "接口操作"
         if entity_type == "exam_teacher":
             # 查询监考安排表，关联教师表
             result = await db.execute(

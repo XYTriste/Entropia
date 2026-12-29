@@ -15,6 +15,8 @@ import {
 import MobileDrawer from './MobileDrawer';
 import { useTheme } from './ThemeContext';
 
+import { useAccess } from './SessionGate';
+
 const navItems = [
   { label: '仪表盘', path: '/dashboard', icon: LayoutDashboard },
   { label: '基础数据', path: '/base-data', icon: Settings },
@@ -27,6 +29,7 @@ const navItems = [
 ];
 
 export default function Header() {
+  const { name, roleLabel, isAdmin, canWrite } = useAccess();
   const location = useLocation();
   const { theme, toggleTheme } = useTheme();
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
@@ -70,6 +73,8 @@ export default function Header() {
         {/* Desktop Navigation */}
         <nav className="hidden md:flex items-center gap-1">
           {navItems.map((item, index) => {
+              if (['/audit-logs', '/adjustments', '/transfer'].includes(item.path) && !isAdmin) return null;
+              if (item.path === '/scheduler' && !canWrite) return null;
             const Icon = item.icon;
             const isActive = location.pathname === item.path;
             return (
@@ -141,15 +146,15 @@ export default function Header() {
           {/* User - desktop */}
           <div className="hidden md:flex items-center gap-3">
             <div className="w-8 h-8 rounded-full border border-[#C8CDD3] dark:border-[#484F58] dark:border-[#30363D] flex items-center justify-center bg-white/80 dark:bg-[#21262D] dark:bg-[#21262D]">
-              <span className="text-xs font-medium text-[#8C959F] dark:text-[#8B949E] dark:text-[#8B949E]">管</span>
+              <span className="text-xs font-medium text-[#8C959F] dark:text-[#8B949E] dark:text-[#8B949E]" title={name}>{name.slice(0, 1)}</span>
             </div>
-            <span className="text-sm text-[#8C959F] dark:text-[#8B949E] dark:text-[#8B949E]">管理员</span>
+            <span className="text-sm text-[#8C959F] dark:text-[#8B949E] dark:text-[#8B949E]" title={name}>{roleLabel}</span>
           </div>
 
           {/* Mobile: user avatar only */}
           <div className="flex md:hidden items-center">
             <div className="w-8 h-8 rounded-full border border-[#C8CDD3] dark:border-[#484F58] dark:border-[#30363D] flex items-center justify-center bg-white/80 dark:bg-[#21262D] dark:bg-[#21262D]">
-              <span className="text-xs font-medium text-[#8C959F] dark:text-[#8B949E] dark:text-[#8B949E]">管</span>
+              <span className="text-xs font-medium text-[#8C959F] dark:text-[#8B949E] dark:text-[#8B949E]" title={name}>{name.slice(0, 1)}</span>
             </div>
           </div>
         </div>

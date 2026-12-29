@@ -13,14 +13,10 @@
 
 import pytest
 
-import sys
-import os
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app", "engine"))
-
-from ab_split import split_ab_classes
-from classroom_alloc import allocate_classrooms, ClassroomAssignment
-from teacher_alloc import (
+from app.engine.ab_split import split_ab_classes, split_ab_classes_major_preferred
+from app.engine.classroom_alloc import allocate_classrooms
+from app.engine.scheduler import SchedulingEngine
+from app.engine.teacher_alloc import (
     allocate_teachers_fixed,
     allocate_teachers_patrol,
     create_teacher_usage_tracker,
@@ -93,17 +89,29 @@ class TestABSplit:
         group_a, group_b = split_ab_classes(classes)
         sum_a = sum(c.student_count for c in group_a)
         sum_b = sum(c.student_count for c in group_b)
-        assert abs(sum_a - sum_b) <= 10 or abs(sum_a - sum_b) / max(sum_a + sum_b, 1) <= 0.05
+        assert (sum_a, sum_b) == (50, 50)
 
     def test_odd_classes_approximate_balance(self):
-        """测试奇数个班级近似均衡：3个班级30人 -> 差值≤30人或≤5%"""
+        """整班不可拆时，三个 30 人班的最优划分是 30 和 60。"""
         classes = [MockClass(1, 30), MockClass(2, 30), MockClass(3, 30)]
         group_a, group_b = split_ab_classes(classes)
         sum_a = sum(c.student_count for c in group_a)
         sum_b = sum(c.student_count for c in group_b)
-        total = sum_a + sum_b
-        diff = abs(sum_a - sum_b)
-        assert diff <= 10 or diff / total <= 0.05
+        assert sorted([sum_a, sum_b]) == [30, 60]
+        assert sorted(c.id for c in group_a + group_b) == [1, 2, 3]
+
+    def test_major_preference_and_fallback(self):
+        classes = [
+            MockClass(1, 30, major_id=1), MockClass(2, 30, major_id=1),
+            MockClass(3, 20, major_id=2), MockClass(4, 20, major_id=2),
+        ]
+        a, b = split_ab_classes_major_preferred(classes, tolerance=0.20)
+        assert {frozenset(c.id for c in group) for group in (a, b)} == {
+            frozenset((1, 2)), frozenset((3, 4))
+        }
+        a, b = split_ab_classes_major_preferred(classes, tolerance=0.15)
+        assert [sum(c.student_count for c in group) for group in (a, b)] == [50, 50]
+        assert sorted(c.id for c in a + b) == [1, 2, 3, 4]
 
     def test_single_class_all_to_a(self):
         """测试单班级全部给A组"""
@@ -269,7 +277,7 @@ class TestTeacherAlloc:
         classrooms = [MockClassroomAssign(101)]  # 1个考场需要2名固定监考
         result = allocate_teachers_fixed(1, classrooms, states)
 
-        assert len(result) == 2
+        assert {assignment.teacher_id for assignment in result} == {1, 2}
         # 验证HC-05：每人不超过上限
         for state in states:
             assert state.assigned_slots <= state.teacher.max_slots
@@ -284,7 +292,7 @@ class TestTeacherAlloc:
             MockTeacher(5, "full_time", 5),
         ]
         states = [TeacherState(t) for t in teachers]
-        result = allocate_teachers_patrol(1, states)
+        result = allocate_teachers_patrol(1, 1, 1, states, patrol_count=3)
 
         assert len(result) == 3
 
@@ -306,13 +314,13 @@ class TestTeacherAlloc:
             assert state.assigned_slots <= 1  # 上限为1
 
     def test_insufficient_teachers(self):
-        """测试教师资源不足时分配失败"""
+        """分配器按约定返回可用人选，完整覆盖由排考引擎另行验收。"""
         teachers = [MockTeacher(1, "full_time", 1)]
         states = [TeacherState(t) for t in teachers]
         classrooms = [MockClassroomAssign(101)]
         result = allocate_teachers_fixed(1, classrooms, states)
-        # 1名教师，max_slots=1，需要2人 -> 失败
-        assert len(result) == 0
+        assert [(t.teacher_id, t.classroom_id) for t in result] == [(1, 101)]
+        assert states[0].remaining == 0
 
     def test_continuous_slots_t1_t2(self):
         """测试连续时段判断：T1-T2连续"""
@@ -363,7 +371,7 @@ class TestTeacherAlloc:
             MockTeacher(4, "full_time", 5),
         ]
         states = [TeacherState(t) for t in teachers]
-        result = allocate_teachers_patrol(1, states)
+        result = allocate_teachers_patrol(1, 1, 1, states, patrol_count=3)
 
         assert len(result) == 3
         # 应优先使用兼职教师
@@ -371,7 +379,7 @@ class TestTeacherAlloc:
             1 for r in result
             if next(s for s in states if s.teacher.id == r.teacher_id).teacher.teacher_type == "part_time"
         )
-        assert part_time_used >= 2  # 至少2名兼职
+        assert part_time_used == 3
 
     def test_teacher_state_assign(self):
         """测试TeacherState分配逻辑"""
@@ -399,63 +407,28 @@ class TestTeacherAlloc:
 class TestSchedulingEngine:
     """排考主引擎集成测试"""
 
-    def _create_engine_data(self):
-        """创建测试数据集"""
-        from scheduler import SchedulingEngine
-
-        time_slots = [
-            MockClassroom.__new__(MockClassroom)  # placeholder
-            for _ in range(20)
-        ]
-        # 创建20个时段
-        time_slots = []
-        for day in range(1, 6):
-            for slot_idx, code in enumerate(["T1", "T2", "T3", "T4"], 1):
-                ts_id = (day - 1) * 4 + slot_idx
-                ts = type("TimeSlot", (), {
-                    "id": ts_id, "day_of_week": day, "slot_code": code,
-                    "start_time": "08:30", "end_time": "10:10",
-                    "is_continuous": code in ("T1", "T3"),
-                })()
-                time_slots.append(ts)
-
-        classrooms = [
-            MockClassroom(1, 120), MockClassroom(2, 100),
-            MockClassroom(3, 80), MockClassroom(4, 60),
-            MockClassroom(5, 50),
-        ]
-
-        teachers = [
-            MockTeacher(i, "full_time" if i <= 10 else "part_time", 5)
-            for i in range(1, 21)
-        ]
-
-        return SchedulingEngine, time_slots, classrooms, teachers
-
     def test_engine_init(self):
         """测试引擎初始化"""
-        from scheduler import SchedulingEngine
         engine = SchedulingEngine(max_solve_time=300)
         assert engine.max_solve_time == 300
 
     def test_engine_init_default_time(self):
         """测试引擎默认求解时间"""
-        from scheduler import SchedulingEngine
         engine = SchedulingEngine()
         assert engine.max_solve_time == 300
 
     @pytest.mark.parametrize("solve_time", [60, 120, 300, 600])
     def test_engine_init_param(self, solve_time):
         """参数化测试引擎不同求解时间"""
-        from scheduler import SchedulingEngine
         engine = SchedulingEngine(max_solve_time=solve_time)
         assert engine.max_solve_time == solve_time
 
     def test_engine_data_insufficient(self):
         """测试引擎无数据时的处理"""
-        from scheduler import SchedulingEngine
         engine = SchedulingEngine(max_solve_time=60)
-        assert engine.max_solve_time == 60
+        result = engine.run(courses=[], classrooms=[], teachers=[], time_slots=[])
+        assert not result.raw_exams
+        assert result.conflict_report.bottlenecks
 
 
 # ============================================================
@@ -479,7 +452,8 @@ class TestConflictDetection:
         states = [TeacherState(t) for t in teachers]
         classrooms = [MockClassroomAssign(101), MockClassroomAssign(102)]
         result = allocate_teachers_fixed(1, classrooms, states)
-        assert len(result) == 0
+        assert [(t.teacher_id, t.classroom_id) for t in result] == [(1, 101)]
+        assert {r.classroom_id for r in classrooms} - {t.classroom_id for t in result} == {102}
 
     def test_patrol_insufficient_teachers(self):
         """测试流动监考教师不足：只有2名教师但需要3名"""
@@ -488,9 +462,9 @@ class TestConflictDetection:
             MockTeacher(2, "part_time", 1),
         ]
         states = [TeacherState(t) for t in teachers]
-        result = allocate_teachers_patrol(1, states)
+        result = allocate_teachers_patrol(1, 1, 1, states, patrol_count=3)
         # 2名教师不够3名，但分配逻辑会尝试使用所有可用教师
-        assert len(result) <= 3  # 最多3名，可能少于3
+        assert sorted(t.teacher_id for t in result) == [1, 2]
 
     def test_multiple_rooms_need_more_teachers(self):
         """测试多教室需要更多教师"""
@@ -501,9 +475,9 @@ class TestConflictDetection:
         # 3个教室需要6名固定监考，只有2名教师
         classrooms = [MockClassroomAssign(101), MockClassroomAssign(102), MockClassroomAssign(103)]
         result = allocate_teachers_fixed(1, classrooms, states)
-        # 2名教师总共10场容量，需要6场 -> 应该成功
-        # 实际分配取决于可用教师数量
-        assert len(result) >= 0
+        # 总场次容量足够，同一时段仍然只能给每人一个岗位。
+        assert sorted(t.teacher_id for t in result) == [1, 2]
+        assert len({t.classroom_id for t in result}) <= 2
 
     def test_empty_classrooms_list(self):
         """测试空教室列表"""
