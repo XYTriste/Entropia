@@ -88,6 +88,8 @@ const App = {
     ],
   },
 
+  identity: null,
+
   // 排考状态
   scheduler: {
     jobId: null,
@@ -366,6 +368,10 @@ const App = {
   // ==========================================
   nav: {
     to(pageName) {
+      if (['adjustments', 'transfer'].includes(pageName)) {
+        App.utils.showToast('现行考表只读，暂不支持微调、调剂或撤销。', 'warning');
+        return;
+      }
       App.currentPage = pageName;
       // Update nav tabs
       document.querySelectorAll('#mainNav .nav-tab').forEach(t => t.classList.toggle('active', t.dataset.page === pageName));
@@ -424,7 +430,7 @@ const App = {
 
     async loadRecentActivity() {
       try {
-        const logs = await App.api.getList('/audit-logs/');
+        const logs = App.identity.role === 'admin' ? await App.api.getList('/audit-logs/') : [];
         const container = document.getElementById('recentActivity');
         if (logs && logs.length > 0) {
           const recent = logs.slice(0, 10);
@@ -1411,44 +1417,21 @@ const App = {
       document.getElementById('btnStartScheduler').disabled = false;
       document.getElementById('btnStartScheduler').innerHTML = '<i class="fas fa-play"></i> 开始自动排考';
       document.getElementById('schedulerProgressPanel').style.display = 'none';
-      App.utils.showToast('已停止排考', 'warning');
+      App.utils.showToast('已停止查询进度，后台任务可能仍在运行。', 'warning');
     },
     onSchedulerComplete(status) {
       const result = status.result || {};
-      const hasViolations = status.status === 'completed_with_violations' || (result.violations && result.violations.length > 0);
+      const warnings = Array.isArray(result.violations) ? result.violations : [];
       document.getElementById('btnStartScheduler').disabled = false;
       document.getElementById('btnStartScheduler').innerHTML = '<i class="fas fa-play"></i> 开始自动排考';
       document.getElementById('schedulerResultPanel').style.display = 'block';
-      let resultHtml = '';
-      if (hasViolations) {
-        resultHtml = `
-        <div class="flex items-center gap-2 mb-3"><i class="fas fa-exclamation-triangle text-warning text-xl"></i><span class="font-semibold text-gray-800">排考完成（有冲突）</span></div>
-        <div class="text-sm text-gray-600 mb-2">求解耗时: ${result.solve_time || '--'}</div>
-        <div class="text-sm text-gray-600 mb-1">排考版本: ${App.utils.escapeHtml(result.version_no || '')}</div>
-        <div class="text-sm text-gray-600 mb-3">已排课程: ${result.exams_scheduled || 0} 门</div>
-        ${result.violations && result.violations.length ? `<div class="text-sm text-warning mb-3"><strong>冲突提示:</strong><ul class="list-disc ml-4 mt-1">${result.violations.map(c => `<li>${App.utils.escapeHtml(c)}</li>`).join('')}</ul></div>` : ''}
-        <button class="btn btn-primary" onclick="App.handlers.applyScheduleResult(${result.version_id || 0})">
-          <i class="fas fa-check"></i> 应用此排考结果
-        </button>
-        <button class="btn btn-success ml-2" onclick="App.handlers.exportExcel()">
-          <i class="fas fa-file-excel"></i> 导出Excel
-        </button>
+      document.getElementById('schedulerResultBody').innerHTML = `
+        <div class="font-semibold text-warning mb-2">已保存草稿 · 未校验</div>
+        <div class="text-sm text-gray-600">版本 ${App.utils.escapeHtml(result.version_no || '--')} · 已排 ${Number(result.exams_scheduled) || 0} 场 · 耗时 ${App.utils.escapeHtml(result.solve_time || '--')}</div>
+        <p class="my-2 text-sm">尚未完成独立校验，暂停发布。现行考表保持不变。</p>
+        ${warnings.length ? '<strong>引擎提示</strong><ul class="list-disc ml-4">' + warnings.map(item => '<li>' + App.utils.escapeHtml(String(item)) + '</li>').join('') + '</ul>' : ''}
       `;
-      } else {
-        resultHtml = `
-        <div class="flex items-center gap-2 mb-3"><i class="fas fa-check-circle text-success text-xl"></i><span class="font-semibold text-gray-800">排考成功</span></div>
-        <div class="text-sm text-gray-600 mb-2">求解耗时: ${result.solve_time || '--'}</div>
-        <div class="text-sm text-gray-600 mb-3">排考版本: ${App.utils.escapeHtml(result.version_no || '')}</div>
-        <button class="btn btn-primary" onclick="App.handlers.applyScheduleResult(${result.version_id || 0})">
-          <i class="fas fa-check"></i> 应用此排考结果
-        </button>
-        <button class="btn btn-success ml-2" onclick="App.handlers.exportExcel()">
-          <i class="fas fa-file-excel"></i> 导出Excel
-        </button>
-      `;
-      }
-      document.getElementById('schedulerResultBody').innerHTML = resultHtml;
-      App.utils.showToast(hasViolations ? '排考完成（有冲突）' : '自动排考完成', hasViolations ? 'warning' : 'success');
+      App.utils.showToast('草稿已保存，未校验。', 'warning');
       // 刷新课程列表以更新排考状态
       App.api.getList('/courses/').then(courses => {
         App.scheduler.courses = courses;
@@ -1468,20 +1451,6 @@ const App = {
       `;
       App.utils.showToast('自动排考失败', 'error');
     },
-    async applyScheduleResult(versionId) {
-      try {
-        await App.api.post(`/scheduler/apply/${versionId}`);
-        App.utils.showToast('排考结果已应用', 'success');
-        // 刷新课程列表以更新排考状态
-        const courses = await App.api.getList('/courses/');
-        App.scheduler.courses = courses;
-        App.cache.courses = courses;
-        App.renderSchedulerCourseList(courses);
-      } catch (e) {
-        App.utils.showToast(e.message || '应用失败', 'error');
-      }
-    },
-
     // --- Results Views ---
     async switchResultView(view) {
       App.currentResultView = view;
@@ -2418,11 +2387,11 @@ const App = {
       document.body.removeChild(a);
     },
     async clearAllData() {
-      App.utils.showModal('⚠️ 确认清除全部数据', `
+      App.utils.showModal('⚠️ 确认清除基础资料', `
         <div class="space-y-2 text-sm">
-          <p class="text-red-600 font-semibold">此操作将删除所有基础数据（专业、教师、教室、班级、课程、学生、排考记录等），且无法撤销！</p>
+          <p class="text-red-600 font-semibold">此操作将删除专业、教师、教室、班级、课程、学生及课程班级关联，无法撤销。</p>
           <p>保留数据：<span class="font-medium">考试时段、审计日志</span></p>
-          <p class="text-gray-500">如需重新导入完整数据，建议先清除旧数据再导入。</p>
+          <p class="text-gray-500">仅限没有考试、巡考或版本记录且无待核实监考场次的数据库。操作前请先备份。</p>
         </div>
       `, async () => {
         try {
@@ -2446,21 +2415,21 @@ const App = {
       }, '确认清除', '取消');
     },
     async initTimeSlots() {
-      App.utils.showModal('确认重置时段', '确定要清空并重新初始化20个标准考试时段吗？这会删除所有自定义时段，且如果有课程引用了现有时段将无法重置。', async () => {
+      App.utils.showModal('补齐标准时段', '只补齐缺失的周一至周五模板，保留原有时段和自定义时间。已有考试日期或排考版本时将拒绝操作。', async () => {
         try {
           const res = await App.api.post('/import-export/init-time-slots');
           App.utils.showToast(res.message, 'success');
           const data = res.data || {};
           const slots = data.slots || [];
-          let info = '已初始化时段:\n';
+          let info = '现有标准时段\n';
           for (const s of slots) {
             info += `ID=${s.id}: 周${['一','二','三','四','五'][s.day_of_week-1]} ${s.slot_code} (${s.start_time}-${s.end_time})\n`;
           }
           App.utils.showModal('时段初始化完成', `<pre class="text-xs bg-gray-50 p-3 rounded overflow-auto" style="max-height: 300px;">${App.utils.escapeHtml(info)}</pre>`, null, '确定');
         } catch (e) {
-          App.utils.showToast(e.message || '重置失败', 'error');
+          App.utils.showToast(e.message || '补齐失败', 'error');
         }
-      }, '确定重置', '取消');
+      }, '确定补齐', '取消');
     },
     handleFileUpload(event) {
       const file = event.target.files[0];
@@ -3302,7 +3271,24 @@ if (typeof App.chat === 'undefined') {
 }
 
 // Launch
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
+  const notice = document.getElementById('accessNotice');
+  try {
+    // 浏览器在同源 /api 下管理 Basic 凭据。先完成单次认证再并发加载业务数据。
+    App.identity = await App.api.get('/session');
+  } catch (err) {
+    notice.textContent = err.message || '无法验证身份';
+    const retry = document.createElement('button');
+    retry.textContent = '重新登录';
+    retry.className = 'btn btn-primary ml-3';
+    retry.onclick = () => window.location.reload();
+    notice.appendChild(retry);
+    return;
+  }
+  const roles = {viewer: '查看', operator: '操作', exporter: '导出', admin: '管理员'};
+  const {name, role} = App.identity;
+  document.body.dataset.role = role;
+  notice.textContent = name + ' · ' + roles[role] + '　现行考表只读。草稿未校验，发布、回滚、微调和调剂已暂停。';
   App.init();
   App.ui.initDashboardCollapse();
 });

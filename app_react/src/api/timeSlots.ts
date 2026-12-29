@@ -27,8 +27,8 @@ export async function getTimeSlots(): Promise<TimeSlot[]> {
   }>('/time-slots/');
   return data.data.items.map((item) => ({
     id: item.id,
-    code: item.code,
-    name: item.name,
+    code: item.slot_code,
+    name: [item.exam_date || item.day_name, item.slot_code].join(' '),
     startTime: item.start_time,
     endTime: item.end_time,
     dayOfWeek: item.day_of_week,
@@ -86,8 +86,8 @@ export async function generateTimeSlots(startDate: string, weeks: number): Promi
   });
   return data.data.items.map((item) => ({
     id: item.id,
-    code: item.code,
-    name: item.name,
+    code: item.slot_code,
+    name: [item.exam_date || item.day_name, item.slot_code].join(' '),
     startTime: item.start_time,
     endTime: item.end_time,
     dayOfWeek: item.day_of_week,

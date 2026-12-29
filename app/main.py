@@ -6,10 +6,18 @@
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from app.access import (
+    AccessLogMiddleware,
+    BusinessRouter,
+    Identity,
+    authorize,
+    pause_adjustments,
+    protect_current_schedule,
+)
 from app.config import get_settings
 from app.routers import (
     adjustments_router,
@@ -48,6 +56,8 @@ app = FastAPI(
     description="考试自动排考系统 - OR-Tools + FastAPI + PostgreSQL",
     lifespan=lifespan,
 )
+
+app.add_middleware(AccessLogMiddleware)
 
 # CORS 中间件
 app.add_middleware(
@@ -88,18 +98,30 @@ async def root() -> dict:
 # 注册路由
 # ============================================================
 
-app.include_router(teachers_router, prefix="/api/teachers", tags=["教师管理"])
-app.include_router(majors_router, prefix="/api/majors", tags=["专业管理"])
-app.include_router(classes_router, prefix="/api/classes", tags=["班级管理"])
-app.include_router(students_router, prefix="/api/students", tags=["学生管理"])
-app.include_router(classrooms_router, prefix="/api/classrooms", tags=["教室管理"])
-app.include_router(courses_router, prefix="/api/courses", tags=["课程管理"])
-app.include_router(time_slots_router, prefix="/api/time-slots", tags=["时段管理"])
-app.include_router(exams_router, prefix="/api/exams", tags=["考试管理"])
-app.include_router(scheduler_router, prefix="/api/scheduler", tags=["排考引擎"])
-app.include_router(adjustments_router, prefix="/api/adjustments", tags=["排考调剂"])
-app.include_router(audit_logs_router, prefix="/api/audit-logs", tags=["审计日志"])
-app.include_router(import_export_router, prefix="/api/import-export", tags=["导入导出"])
-app.include_router(chat_router, prefix="/api/chat", tags=["AI 助手"])
-app.include_router(kpi_router, prefix="/api/kpi", tags=["KPI 数据"])
-app.include_router(transfer_router, prefix="/api/transfer", tags=["教师调剂"])
+api = BusinessRouter(
+    dependencies=[Depends(authorize), Depends(pause_adjustments), Depends(protect_current_schedule)]
+)
+
+
+@api.get("/api/session", tags=["系统"])
+async def current_session(identity: Identity = Depends(authorize)) -> Identity:
+    """仅返回当前登录人的标识和权限，不返回凭据。"""
+    return identity
+
+
+api.include_router(teachers_router, prefix="/api/teachers", tags=["教师管理"])
+api.include_router(majors_router, prefix="/api/majors", tags=["专业管理"])
+api.include_router(classes_router, prefix="/api/classes", tags=["班级管理"])
+api.include_router(students_router, prefix="/api/students", tags=["学生管理"])
+api.include_router(classrooms_router, prefix="/api/classrooms", tags=["教室管理"])
+api.include_router(courses_router, prefix="/api/courses", tags=["课程管理"])
+api.include_router(time_slots_router, prefix="/api/time-slots", tags=["时段管理"])
+api.include_router(exams_router, prefix="/api/exams", tags=["考试管理"])
+api.include_router(scheduler_router, prefix="/api/scheduler", tags=["排考引擎"])
+api.include_router(adjustments_router, prefix="/api/adjustments", tags=["排考调剂"])
+api.include_router(audit_logs_router, prefix="/api/audit-logs", tags=["审计日志"])
+api.include_router(import_export_router, prefix="/api/import-export", tags=["导入导出"])
+api.include_router(chat_router, prefix="/api/chat", tags=["AI 助手"])
+api.include_router(kpi_router, prefix="/api/kpi", tags=["KPI 数据"])
+api.include_router(transfer_router, prefix="/api/transfer", tags=["教师调剂"])
+app.include_router(api)

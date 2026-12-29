@@ -87,7 +87,7 @@ export default function ExportModal({
 
         {/* Content */}
         <div className="p-6 space-y-5">
-          {/* Version Selection */}
+          <p className="text-sm text-amber-700 dark:text-amber-300">导出内容未通过独立校验，请先核对再使用。</p>
           <div className="space-y-3">
             <label className="text-sm font-medium text-[#1F2328] dark:text-[#E6EDF3]">
               选择版本
@@ -103,10 +103,10 @@ export default function ExportModal({
                 />
                 <div>
                   <div className="text-sm font-medium text-[#1F2328] dark:text-[#E6EDF3]">
-                    导出全部已排考数据
+                    导出现行考表
                   </div>
                   <div className="text-xs text-[#8C959F] dark:text-[#8B949E]">
-                    导出所有已发布的考试记录
+                    不包含草稿或归档
                   </div>
                 </div>
               </label>

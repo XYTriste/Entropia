@@ -4,20 +4,22 @@
 提供排考引擎的触发、状态查询、版本管理:
 - 触发自动排考
 - 查询排考状态
-- 应用排考结果
+- 生成排考草稿，显示校验状态
 - 排考历史版本列表
 - 版本详情
-- 回滚到版本
+- 保护已发布和归档版本，暂停发布与回滚
 """
 
 import json
+import logging
 import uuid
-from datetime import date, datetime, timezone, timedelta
+from collections.abc import Sequence
+from datetime import date, datetime
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -25,20 +27,18 @@ from app.database import get_db
 from app.models.classroom import Classroom
 from app.models.course import Course
 from app.models.course_class import CourseClass
-from app.models.exam import Exam, ExamLabel, ExamStatus
-from app.models.exam_classroom import ExamClassroom
-from app.models.exam_classroom_class import ExamClassroomClass
-from app.models.exam_teacher import ExamTeacher, ExamTeacherRole
-from app.models.patrol_teacher import PatrolTeacher
 from app.models.schedule_config import ScheduleConfig
 from app.models.schedule_version import ScheduleVersion, ScheduleVersionStatus
 from app.models.teacher import Teacher
 from app.models.time_slot import TimeSlot
+from app.services.data_guard import lock_schedule_inputs
+from app.services.publication_guard import publication_block_reason, read_snapshot
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
-# 国内时区 UTC+8
-CN_TZ = timezone(timedelta(hours=8))
+# 排考引擎的 success 和快照中的自述字段均不能替代独立校验。
+VALIDATION_STATE = {"validation_status": "unverified", "publishable": False}
 
 # 排考任务内存存储 (生产环境应使用 Redis)
 _scheduler_jobs: dict[str, dict[str, Any]] = {}
@@ -92,6 +92,32 @@ async def _load_scheduler_data(db: AsyncSession, course_ids: list[int] | None = 
     time_slots = result.scalars().all()
 
     return courses, classrooms, teachers, time_slots
+
+
+async def _draft_inputs_exist(
+    db: AsyncSession,
+    courses: Sequence[Course],
+    classrooms: Sequence[Classroom],
+    teachers: Sequence[Teacher],
+    slots: Sequence[TimeSlot],
+) -> bool:
+    """求解后才与删除、重建时段串行，避免在长时间求解期间锁表。"""
+    # 即将插入草稿，避免多个共享锁持有者同时升级写锁。
+    await lock_schedule_inputs(db, exclusive=True)
+    links = [link for course in courses for link in course.class_links]
+    for model, inputs in (
+        (Course, courses),
+        (CourseClass, links),
+        (Classroom, classrooms),
+        (Teacher, teachers),
+    ):
+        expected = {row.id for row in inputs}
+        if not expected.issubset(await db.scalars(select(model.id))):
+            return False
+    dates = await db.execute(
+        select(TimeSlot.id, TimeSlot.exam_date, TimeSlot.slot_code)
+    )
+    return {(s.id, s.exam_date, s.slot_code) for s in slots}.issubset(dates)
 
 
 # ============================================================
@@ -166,6 +192,30 @@ async def run_scheduler(
             )
             return {"code": 0, "message": "success", "data": _scheduler_jobs[job_id]}
 
+        # 直接调用 run 时同样检查日历，避免忽略用户请求改用旧日期。
+        if (
+            not exam_start_date
+            or exam_start_date.weekday() != 0
+            or not 1 <= exam_weeks <= 4
+            or (req.exam_start_date is not None and req.exam_start_date != exam_start_date)
+            or (req.exam_weeks is not None and req.exam_weeks != exam_weeks)
+        ):
+            _scheduler_jobs[job_id].update(status="failed", error="考试起始日期或周数与已有日历不一致")
+            return {"code": 0, "message": "排考未启动", "data": _scheduler_jobs[job_id]}
+        expected = {
+            (7 * week + day, day + 1, f"T{period}")
+            for week in range(exam_weeks)
+            for day in range(5)
+            for period in range(1, 5)
+        }
+        actual = {
+            ((slot.exam_date - exam_start_date).days, slot.day_of_week, slot.slot_code)
+            for slot in generated_slots
+        }
+        if actual != expected:
+            _scheduler_jobs[job_id].update(status="failed", error="考试日历有缺失、重复或错位的时段")
+            return {"code": 0, "message": "排考未启动", "data": _scheduler_jobs[job_id]}
+
         # 构建模板 -> 生成时段的映射（用于公共课映射）
         template_slots = {ts.id: ts for ts in time_slots if ts.exam_date is None}
         # 按 (day_of_week, slot_code) 分组生成记录，取 exam_date 最小者（第一周）
@@ -179,22 +229,22 @@ async def run_scheduler(
             courses = [c for c in courses if c.course_type.value == "public"]
         elif req.strategy == "major_only":
             courses = [c for c in courses if c.course_type.value == "major"]
+        if not courses:
+            _scheduler_jobs[job_id].update(status="failed", error="所选范围内没有可排课程")
+            return {"code": 0, "message": "排考未启动", "data": _scheduler_jobs[job_id]}
 
+        from app.engine.models import Class as EngineClass
+        from app.engine.models import Classroom as EngineClassroom
+        from app.engine.models import Course as EngineCourse
+        from app.engine.models import CourseClass as EngineCourseClass
+        from app.engine.models import Teacher as EngineTeacher
+        from app.engine.models import TimeSlot as EngineTimeSlot
         from app.engine.scheduler import SchedulingEngine
-        from app.engine.models import (
-            Class as EngineClass,
-            Classroom as EngineClassroom,
-            Course as EngineCourse,
-            CourseClass as EngineCourseClass,
-            Teacher as EngineTeacher,
-            TimeSlot as EngineTimeSlot,
-        )
 
         fixed_teachers_per_room = req.fixed_teachers_per_room
         if fixed_teachers_per_room is None:
             fixed_teachers_per_room = config.fixed_teachers_per_room if config else 2
         patrol_teacher_count = config.patrol_teacher_count_per_slot_pair if config else 2
-        import json
         patrol_group_rules = json.loads(config.patrol_group_rules) if config and config.patrol_group_rules else None
         classroom_priority_rules = json.loads(config.classroom_priority_rules) if config and config.classroom_priority_rules else None
         enable_max_days_constraint = req.enable_max_days_constraint
@@ -298,6 +348,15 @@ async def run_scheduler(
             exam_weeks=exam_weeks,
         )
 
+        if not await _draft_inputs_exist(
+            db, courses, classrooms, teachers, generated_slots
+        ):
+            await db.rollback()
+            job = _scheduler_jobs[job_id]
+            job["status"] = "failed"
+            job["error"] = "排考期间基础资料已删除或考试日期已改变，请重新生成草稿"
+            return {"code": 0, "message": "排考失败", "data": job}
+
         # 构建名称映射，用于生成自包含快照
         from app.models.class_ import Class as ClassModel
         class_result = await db.execute(select(ClassModel))
@@ -307,10 +366,11 @@ async def run_scheduler(
         teacher_map = {t.id: t for t in teachers}
         slot_time_map = {ts.id: (ts.start_time, ts.end_time) for ts in time_slots}
 
-        version_no = datetime.now().strftime("%Y%m%d-%H%M%S")
+        version_no = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         # 使用原始 Exam 对象生成 snapshot，保留 A/B 卷独立记录及 classroom_id
         # 快照增加冗余名称/时间字段，使其自包含（后续从快照构建视图无需查库）
         snapshot = {
+            "scope": {"strategy": req.strategy, "course_ids": req.course_ids},
             "success": schedule_result.success,
             "exams": [
                 {
@@ -401,6 +461,7 @@ async def run_scheduler(
 
         _scheduler_jobs[job_id]["status"] = "completed" if schedule_result.success else "completed_with_violations"
         _scheduler_jobs[job_id]["result"] = {
+            **VALIDATION_STATE,
             "version_id": version.id,
             "version_no": version_no,
             "success": schedule_result.success,
@@ -411,10 +472,11 @@ async def run_scheduler(
 
         return {"code": 0, "message": "success", "data": _scheduler_jobs[job_id]}
 
-    except Exception as e:
-        import traceback
+    except Exception:
+        await db.rollback()
+        logger.exception("生成排考草稿失败，任务 %s", job_id)
         _scheduler_jobs[job_id]["status"] = "failed"
-        _scheduler_jobs[job_id]["error"] = f"{str(e)}\n{traceback.format_exc()}"
+        _scheduler_jobs[job_id]["error"] = "生成排考草稿失败，请联系管理员查看日志"
         return {"code": 0, "message": "排考失败", "data": _scheduler_jobs[job_id]}
 
 
@@ -440,254 +502,59 @@ async def get_scheduler_status(
 # ============================================================
 
 
+async def _get_version(
+    db: AsyncSession, version_id: int, *, for_update: bool = False
+) -> ScheduleVersion:
+    version = await db.get(ScheduleVersion, version_id, with_for_update=for_update)
+    if not version:
+        raise HTTPException(status_code=404, detail=f"排考版本(id={version_id})不存在")
+    return version
+
+
 @router.post("/apply/{version_id}", response_model=dict)
 async def apply_schedule_version(
     version_id: int,
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """应用排考版本 (将草稿版本变为已发布，并持久化到 exams 表)"""
-    version = await db.get(ScheduleVersion, version_id)
-    if not version:
-        raise HTTPException(status_code=404, detail=f"排考版本(id={version_id})不存在")
-
-    if version.status == ScheduleVersionStatus.PUBLISHED:
-        return {"code": 0, "message": "该版本已发布", "data": None}
-
-    # 1. 将其他已发布版本归档
-    result = await db.execute(
-        select(ScheduleVersion).where(ScheduleVersion.status == ScheduleVersionStatus.PUBLISHED)
-    )
-    for v in result.scalars().all():
-        v.status = ScheduleVersionStatus.ARCHIVED
-        db.add(v)
-
-    # 2. 清除旧的已排考记录
-    from sqlalchemy import delete
-    await db.execute(delete(Exam).where(Exam.status == ExamStatus.SCHEDULED))
-    await db.execute(delete(PatrolTeacher))
-    await db.flush()
-
-    # 3. 解析快照并创建新记录
-    snapshot = {}
-    if version.data_snapshot:
-        try:
-            snapshot = json.loads(version.data_snapshot)
-        except json.JSONDecodeError:
-            snapshot = {}
-
-    exam_map: dict[int, Exam] = {}
-    for er in snapshot.get("exams", []):
-        label_str = er.get("exam_label")
-        exam_label = None
-        if label_str == "A":
-            exam_label = ExamLabel.A
-        elif label_str == "B":
-            exam_label = ExamLabel.B
-        elif label_str == "A+B":
-            # A+B 表示合并展示，实际应创建两场考试
-            # 这里保持 compatibility：如果 snapshot 存的是 A+B，
-            # 说明是旧版合并结果，按单场无标签处理
-            exam_label = None
-
-        exam = Exam(
-            course_id=er["course_id"],
-            time_slot_id=er.get("time_slot_id"),
-            exam_label=exam_label,
-            status=ExamStatus.SCHEDULED,
-            is_locked=False,
-        )
-        db.add(exam)
-        await db.flush()
-        exam_map[er.get("exam_id", 0)] = exam
-
-        # 教室分配 (去重：同一考试同一教室只出现一次，人数累加)
-        room_dict: dict[int, dict] = {}
-        for cr in er.get("classrooms", []):
-            rid = cr["classroom_id"]
-            if rid not in room_dict:
-                room_dict[rid] = {"student_count": 0, "class_ids": []}
-            room_dict[rid]["student_count"] += cr.get("student_count", 0)
-            room_dict[rid]["class_ids"].extend(cr.get("class_ids", []))
-
-        for rid, info in room_dict.items():
-            ec = ExamClassroom(
-                exam_id=exam.id,
-                classroom_id=rid,
-                total_students=info["student_count"],
-            )
-            db.add(ec)
-            await db.flush()
-
-            # 班级分配：优先使用 snapshot 中的 class_assignments（含具体人数）
-            # 兼容旧版 snapshot 没有 class_assignments 的情况，退化为平均分配
-            class_assignments = []
-            for cr in er.get("classrooms", []):
-                if cr.get("classroom_id") == rid:
-                    class_assignments = cr.get("class_assignments", [])
-                    break
-
-            if class_assignments:
-                # 使用 snapshot 中的具体人数
-                seen_class_ids = set()
-                for ca in class_assignments:
-                    cid = ca.get("class_id")
-                    if not cid or cid in seen_class_ids:
-                        continue
-                    seen_class_ids.add(cid)
-                    db.add(ExamClassroomClass(
-                        exam_classroom_id=ec.id,
-                        class_id=cid,
-                        student_count=ca.get("student_count", 0),
-                    ))
-            else:
-                # 兼容旧版 snapshot：按 class_ids 平均分配
-                class_ids = list(dict.fromkeys(info["class_ids"]))
-                total = info["student_count"]
-                if class_ids:
-                    base = total // len(class_ids)
-                    rem = total % len(class_ids)
-                    for idx, cid in enumerate(class_ids):
-                        if not cid:
-                            continue
-                        count = base + (1 if idx < rem else 0)
-                        db.add(ExamClassroomClass(
-                            exam_classroom_id=ec.id,
-                            class_id=cid,
-                            student_count=count,
-                        ))
-
-        # 教师分配 (去重：同一考试同一教师同一角色同一教室只出现一次)
-        seen_teachers = set()
-        for tr in er.get("teachers", []):
-            tkey = (tr["teacher_id"], tr.get("role", "fixed"), tr.get("classroom_id"))
-            if tkey in seen_teachers:
-                continue
-            seen_teachers.add(tkey)
-            role = ExamTeacherRole.FIXED if tr.get("role") == "fixed" else ExamTeacherRole.PATROL
-            db.add(ExamTeacher(
-                exam_id=exam.id,
-                teacher_id=tr["teacher_id"],
-                role=role,
-                classroom_id=tr.get("classroom_id"),
-                patrol_group_name=tr.get("patrol_group_name"),
-            ))
-
-    # 4. 流动监考 (去重)
-    seen_patrols = set()
-    for pr in snapshot.get("patrol_teachers", []):
-        for tid in pr.get("teacher_ids", []):
-            pkey = (pr["time_slot_id"], tid)
-            if pkey in seen_patrols:
-                continue
-            seen_patrols.add(pkey)
-            db.add(PatrolTeacher(
-                time_slot_id=pr["time_slot_id"],
-                teacher_id=tid,
-            ))
-
-    # 5. 更新教师 current_slots（统计每个教师被分配的总场次）
-    # 流动监考按 slot_pair（T1/T2 或 T3/T4）计为 1 场，而非按 time_slot_id 计为 2 场
-    teacher_slot_counts: dict[int, set] = {}  # teacher_id -> set of slot identifiers
-
-    # 构建 time_slot_id -> (day_of_week, slot_pair) 映射
-    slot_pair_map: dict[int, tuple[int, int]] = {}
-    for er in snapshot.get("exams", []):
-        ts_id = er.get("time_slot_id")
-        if ts_id and ts_id not in slot_pair_map:
-            dow = er.get("day_of_week")
-            sc = er.get("slot_code")
-            sp = 1 if sc in ("T1", "T2") else 2 if sc in ("T3", "T4") else 0
-            if dow and sp:
-                slot_pair_map[ts_id] = (dow, sp)
-    for pr in snapshot.get("patrol_teachers", []):
-        ts_id = pr.get("time_slot_id")
-        if ts_id and ts_id not in slot_pair_map:
-            dow = pr.get("day_of_week")
-            sc = pr.get("slot_code")
-            sp = 1 if sc in ("T1", "T2") else 2 if sc in ("T3", "T4") else 0
-            if dow and sp:
-                slot_pair_map[ts_id] = (dow, sp)
-
-    # fixed 按 time_slot_id 计数；patrol 按 (day_of_week, slot_pair) 计数
-    for er in snapshot.get("exams", []):
-        ts_id = er.get("time_slot_id")
-        for tr in er.get("teachers", []):
-            tid = tr["teacher_id"]
-            if tid not in teacher_slot_counts:
-                teacher_slot_counts[tid] = set()
-            if tr.get("role") == "patrol" and ts_id in slot_pair_map:
-                teacher_slot_counts[tid].add(("patrol", *slot_pair_map[ts_id]))
-            elif ts_id:
-                teacher_slot_counts[tid].add(ts_id)
-
-    # patrol_teachers 补充（覆盖 exams 中可能遗漏的 patrol 记录）
-    for pr in snapshot.get("patrol_teachers", []):
-        ts_id = pr.get("time_slot_id")
-        pair_key = ("patrol", *slot_pair_map[ts_id]) if ts_id in slot_pair_map else ts_id
-        for tid in pr.get("teacher_ids", []):
-            if tid not in teacher_slot_counts:
-                teacher_slot_counts[tid] = set()
-            teacher_slot_counts[tid].add(pair_key)
-
-    # 先重置所有教师的 current_slots，避免旧版本数据残留
-    await db.execute(update(Teacher).values(current_slots=0))
-
-    # 写入数据库
-    for tid, slots in teacher_slot_counts.items():
-        teacher = await db.get(Teacher, tid)
-        if teacher:
-            teacher.current_slots = len(slots)
-            db.add(teacher)
-
-    # 6. 更新版本状态
-    version.status = ScheduleVersionStatus.PUBLISHED
-    db.add(version)
-    await db.commit()
-
-    return {"code": 0, "message": "版本已发布，排考结果已应用", "data": {"version_id": version_id}}
+    """保留发布接口以解释拒绝原因。独立校验上线前禁止覆盖现行考表。"""
+    version = await _get_version(db, version_id)
+    if version.status != ScheduleVersionStatus.DRAFT:
+        raise HTTPException(status_code=409, detail="已发布或归档的版本不能重新应用")
+    reason = await publication_block_reason(db, version.data_snapshot)
+    raise HTTPException(status_code=409, detail=f"未校验，禁止发布。{reason}")
 
 
-# ============================================================
-# 版本列表
-# ============================================================
+def _version_data(version: ScheduleVersion, *, include_snapshot: bool = False) -> dict:
+    snapshot = read_snapshot(version.data_snapshot)
+    data = {
+        "id": version.id,
+        "version_no": version.version_no,
+        "status": version.status.value,
+        "description": version.description,
+        "created_at": version.created_at.isoformat() if version.created_at else None,
+        "success": snapshot.get("success") if snapshot else None,
+        **VALIDATION_STATE,
+    }
+    if include_snapshot:
+        data["snapshot"] = snapshot
+    return data
 
 
 @router.get("/versions", response_model=dict)
 async def list_schedule_versions(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """获取排考历史版本列表"""
-    result = await db.execute(
-        select(ScheduleVersion).order_by(ScheduleVersion.created_at.desc())
-    )
-    versions = result.scalars().all()
-
+    """获取排考历史版本列表。求解成功与是否通过独立校验分别展示。"""
+    versions = (
+        await db.scalars(
+            select(ScheduleVersion).order_by(ScheduleVersion.created_at.desc())
+        )
+    ).all()
     return {
         "code": 0,
         "message": "success",
-        "data": {
-            "total": len(versions),
-            "items": [
-                {
-                    "id": v.id,
-                    "version_no": v.version_no,
-                    "status": v.status.value,
-                    "description": v.description,
-                    "created_at": v.created_at.isoformat() if v.created_at else None,
-                    "success": (
-                        json.loads(v.data_snapshot).get("success")
-                        if v.data_snapshot else None
-                    ),
-                }
-                for v in versions
-            ],
-        },
+        "data": {"total": len(versions), "items": [_version_data(v) for v in versions]},
     }
-
-
-# ============================================================
-# 版本详情
-# ============================================================
 
 
 @router.get("/versions/{version_id}", response_model=dict)
@@ -695,30 +562,13 @@ async def get_schedule_version(
     version_id: int,
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """获取排考版本详情"""
-    version = await db.get(ScheduleVersion, version_id)
-    if not version:
-        raise HTTPException(status_code=404, detail=f"排考版本(id={version_id})不存在")
-
-    data = {
-        "id": version.id,
-        "version_no": version.version_no,
-        "status": version.status.value,
-        "description": version.description,
-        "created_at": version.created_at.isoformat() if version.created_at else None,
+    """获取排考版本详情。"""
+    version = await _get_version(db, version_id)
+    return {
+        "code": 0,
+        "message": "success",
+        "data": _version_data(version, include_snapshot=True),
     }
-    if version.data_snapshot:
-        try:
-            data["snapshot"] = json.loads(version.data_snapshot)
-        except json.JSONDecodeError:
-            data["snapshot"] = None
-
-    return {"code": 0, "message": "success", "data": data}
-
-
-# ============================================================
-# 回滚到版本
-# ============================================================
 
 
 @router.post("/rollback/{version_id}", response_model=dict)
@@ -726,27 +576,11 @@ async def rollback_schedule_version(
     version_id: int,
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """回滚到指定排考版本"""
-    version = await db.get(ScheduleVersion, version_id)
-    if not version:
-        raise HTTPException(status_code=404, detail=f"排考版本(id={version_id})不存在")
-
-    result = await db.execute(select(ScheduleVersion))
-    for v in result.scalars().all():
-        if v.status == ScheduleVersionStatus.PUBLISHED:
-            v.status = ScheduleVersionStatus.ARCHIVED
-            db.add(v)
-
-    version.status = ScheduleVersionStatus.PUBLISHED
-    db.add(version)
-    await db.commit()
-
-    return {"code": 0, "message": f"已回滚到版本 {version.version_no}", "data": {"version_id": version_id}}
-
-
-# ============================================================
-# 删除排考版本
-# ============================================================
+    """历史快照还不能完整恢复现行考表、巡考及教师负荷，暂停回滚。"""
+    await _get_version(db, version_id)
+    raise HTTPException(
+        status_code=409, detail="版本回滚已停用，暂不支持完整恢复现行考表"
+    )
 
 
 @router.delete("/versions/{version_id}", response_model=dict)
@@ -754,68 +588,13 @@ async def delete_schedule_version(
     version_id: int,
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """删除排考版本
-
-    - 如果是草稿版本(DRAFT)：直接删除版本记录
-    - 如果是已发布版本(PUBLISHED)：同时删除相关的 exams 表数据
-    - 已归档版本(ARCHIVED)：直接删除版本记录
-    """
-    version = await db.get(ScheduleVersion, version_id)
-    if not version:
-        raise HTTPException(status_code=404, detail=f"排考版本(id={version_id})不存在")
-
-    deleted_exams = 0
-
-    # 如果是已发布版本，需要同时删除关联的考试数据
-    if version.status == ScheduleVersionStatus.PUBLISHED:
-        # 先获取该版本关联的考试数据（通过快照中的exam_id）
-        snapshot = {}
-        if version.data_snapshot:
-            try:
-                snapshot = json.loads(version.data_snapshot)
-            except json.JSONDecodeError:
-                snapshot = {}
-
-        # 清除关联的 ExamTeacher、ExamClassroomClass、ExamClassroom、PatrolTeacher
-        exam_ids = [er.get("exam_id") for er in snapshot.get("exams", []) if er.get("exam_id")]
-        if exam_ids:
-            # 删除 ExamTeacher
-            await db.execute(
-                delete(ExamTeacher).where(ExamTeacher.exam_id.in_(exam_ids))
-            )
-            # 获取所有相关的 ExamClassroom
-            result = await db.execute(
-                select(ExamClassroom.id).where(ExamClassroom.exam_id.in_(exam_ids))
-            )
-            exam_classroom_ids = [ec.id for ec in result.scalars().all()]
-            # 删除 ExamClassroomClass
-            if exam_classroom_ids:
-                await db.execute(
-                    delete(ExamClassroomClass).where(ExamClassroomClass.exam_classroom_id.in_(exam_classroom_ids))
-                )
-            # 删除 ExamClassroom
-            await db.execute(
-                delete(ExamClassroom).where(ExamClassroom.exam_id.in_(exam_ids))
-            )
-            # 删除 Exam
-            await db.execute(delete(Exam).where(Exam.id.in_(exam_ids)))
-            deleted_exams = len(exam_ids)
-
-        # 删除所有 PatrolTeacher（因为PUBLISHED版本的流动监考会写入数据库）
-        await db.execute(delete(PatrolTeacher))
-
-        # 重置教师的 current_slots
-        await db.execute(update(Teacher).values(current_slots=0))
-
-    # 删除版本记录
+    """仅允许删除草稿，保留所有发布及归档记录。"""
+    version = await _get_version(db, version_id, for_update=True)
+    if version.status != ScheduleVersionStatus.DRAFT:
+        raise HTTPException(status_code=409, detail="已发布或归档的排考版本不可删除")
     await db.delete(version)
     await db.commit()
-
-    return {
-        "code": 0,
-        "message": f"版本已删除{'，同时删除了 ' + str(deleted_exams) + ' 条考试记录' if deleted_exams > 0 else ''}",
-        "data": {"deleted_exams": deleted_exams}
-    }
+    return {"code": 0, "message": "草稿已删除", "data": {"deleted_exams": 0}}
 
 
 # ============================================================
@@ -934,5 +713,3 @@ async def update_schedule_config(
             "ab_major_tolerance": config.ab_major_tolerance,
         },
     }
-
-

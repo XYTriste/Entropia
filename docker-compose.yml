@@ -25,7 +25,7 @@ services:
       # 数据持久化卷
       - postgres_data:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     healthcheck:
       test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
       interval: 5s
@@ -58,7 +58,7 @@ services:
       # 禁用 .pyc 字节码缓存，避免加载旧代码
       PYTHONDONTWRITEBYTECODE: "1"
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       # 开发模式：代码热重载（生产环境可注释掉）
       - ./app:/app/app
@@ -94,7 +94,7 @@ services:
     depends_on:
       - api
     ports:
-      - "80:80"
+      - "127.0.0.1:80:80"
       # HTTPS（可选，需配置SSL证书）
       # - "443:443"
     volumes:

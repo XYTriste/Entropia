@@ -66,7 +66,10 @@ import {
 } from '@/data/mock';
 
 // ── 教师详情组件（接入 /api/teachers/{id}/exams）──────────────────
-import apiClient from '@/api/client';
+import apiClient, { requestError } from '@/api/client';
+import { useAccess } from '@/components/SessionGate';
+import { useMutation } from '@tanstack/react-query';
+import { toast } from 'sonner';
 
 interface TeacherExamData {
   teacher_id: number;
@@ -302,6 +305,7 @@ interface TabState {
 const initTabState = (): TabState => ({ search: '', page: 1, selected: [] });
 
 export default function BaseDataView() {
+  const { isAdmin, canWrite } = useAccess();
   const [activeTab, setActiveTab] = useState<BaseDataType>('teachers');
   const [tabStates, setTabStates] = useState<Record<BaseDataType, TabState>>({
     teachers: initTabState(),
@@ -376,6 +380,17 @@ export default function BaseDataView() {
   const updateTimeSlot = useUpdateTimeSlot();
   const deleteTimeSlot = useDeleteTimeSlot();
   const generateTimeSlots = useGenerateTimeSlots();
+  const fillTemplates = useMutation({
+    mutationFn: async () => {
+      const { data } = await apiClient.post<{ message: string }>('/import-export/init-time-slots');
+      return data.message;
+    },
+    onSuccess: message => {
+      toast.success(message);
+      timeSlotsQuery.refetch();
+    },
+    onError: error => toast.error(requestError(error, '无法补齐时段模板。')),
+  });
 
   // ── 统一获取当前 Tab 的 query 结果 ───────────────────────────
   const currentQuery = (() => {
@@ -445,7 +460,7 @@ export default function BaseDataView() {
   };
 
   const handleDelete = () => {
-    if (!editItem?.id) return;
+    if (!isAdmin || !editItem?.id) return;
     currentMutations.delete.mutate(editItem.id as number, {
       onSuccess: () => {
         setShowDeleteConfirm(false);
@@ -577,11 +592,11 @@ export default function BaseDataView() {
       case 'time-slots':
         return [
           { key: 'id', label: 'ID', width: '60px' },
-          { key: 'exam_date', label: '考试日期', width: '100px' },
-          { key: 'day_name', label: '星期', width: '80px' },
-          { key: 'slot_code', label: '时段', width: '80px' },
-          { key: 'start_time', label: '开始时间', width: '100px' },
-          { key: 'end_time', label: '结束时间', width: '100px' },
+          { key: 'examDate', label: '考试日期', width: '100px' },
+          { key: 'dayOfWeek', label: '星期', width: '80px' },
+          { key: 'code', label: '时段', width: '80px' },
+          { key: 'startTime', label: '开始时间', width: '100px' },
+          { key: 'endTime', label: '结束时间', width: '100px' },
           { key: 'actions', label: '操作', width: '96px' },
         ];
     }
@@ -593,13 +608,13 @@ export default function BaseDataView() {
     if (key === 'actions') {
       return (
         <div className="flex items-center gap-1">
-          <button
+          {canWrite && activeTab !== 'time-slots' && <button
             onClick={() => { setEditItem(item); setShowEditDialog(true); }}
             className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-[#D4A373]/10 transition-colors group/btn"
             title="编辑"
           >
             <Pencil size={14} className="text-[#8C959F] dark:text-[#8B949E] group-hover/btn:text-[#D4A373] transition-colors" />
-          </button>
+          </button>}
           <button
             onClick={() => { setEditItem(item); setShowDetailDialog(true); }}
             className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-[#6395C3]/10 transition-colors group/btn"
@@ -607,13 +622,13 @@ export default function BaseDataView() {
           >
             <Eye size={14} className="text-[#8C959F] dark:text-[#8B949E] group-hover/btn:text-[#6395C3] transition-colors" />
           </button>
-          <button
+          {isAdmin && (activeTab !== 'time-slots' || Boolean(item.examDate)) && <button
             onClick={() => { setEditItem(item); setShowDeleteConfirm(true); }}
             className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-[#C27A63]/10 transition-colors group/btn"
             title="删除"
           >
             <Trash2 size={14} className="text-[#8C959F] dark:text-[#8B949E] group-hover/btn:text-[#C27A63] transition-colors" />
-          </button>
+          </button>}
         </div>
       );
     }
@@ -695,7 +710,7 @@ export default function BaseDataView() {
         </span>
       );
     }
-    if (key === 'day_of_week') {
+    if (key === 'dayOfWeek') {
       const dayMap: Record<number, string> = {
         0: '全周', 1: '周一', 2: '周二', 3: '周三', 4: '周四', 5: '周五', 6: '周六', 7: '周日',
       };
@@ -707,11 +722,10 @@ export default function BaseDataView() {
       const date = new Date(val as string);
       return isNaN(date.getTime()) ? String(val) : date.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
     }
-    if (key === 'exam_date') {
+    if (key === 'examDate') {
       const val = item[key];
       if (!val) return <span className="text-[#8C959F] dark:text-[#8B949E]">模板</span>;
-      const dateLabel = (item['date_label'] as string) || String(val).slice(5);
-      return dateLabel;
+      return String(val);
     }
     return String(item[key] ?? '-');
   };
@@ -770,9 +784,17 @@ export default function BaseDataView() {
                   {isFetching ? '加载中...' : `共 ${totalCount} 条记录`}
                 </span>
               </div>
-              <div className="flex items-center gap-2">
-                {activeTab === 'time-slots' ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {!canWrite ? <span className="text-sm">只读</span> : activeTab === 'time-slots' ? (
                   <>
+                  {isAdmin && (
+                    <button type="button" className="text-sm text-[#D4A373]"
+                      disabled={fillTemplates.isPending || generateTimeSlots.isPending}
+                      title="保留已有时段，只补齐缺失的标准模板"
+                      onClick={() => fillTemplates.mutate()}>
+                      补齐时段模板
+                    </button>
+                  )}
                     <input
                       type="date"
                       value={generateStartDate}
@@ -797,23 +819,23 @@ export default function BaseDataView() {
                           return;
                         }
                         const d = new Date(generateStartDate);
-                        if (d.getDay() !== 1) {
+                        if (d.getUTCDay() !== 1) {
                           alert('考试起始日期必须是周一');
                           return;
                         }
                         generateTimeSlots.mutate(
                           { startDate: generateStartDate, weeks: generateWeeks },
                           {
-                            onSuccess: () => alert('考试时段生成成功'),
-                            onError: (err: Error) => alert('生成失败：' + err.message),
+                            onSuccess: () => toast.success('考试时段已生成或复用。'),
+                            onError: err => toast.error(requestError(err, '无法生成考试时段。')),
                           }
                         );
                       }}
-                      disabled={generateTimeSlots.isPending}
+                      disabled={fillTemplates.isPending || generateTimeSlots.isPending}
                       className="btn-amber flex items-center gap-2 text-sm disabled:opacity-50"
                     >
                       <Plus size={14} />
-                      {generateTimeSlots.isPending ? '生成中...' : '生成考试时段'}
+                      {generateTimeSlots.isPending ? '生成中...' : '生成或复用时段'}
                     </button>
                   </>
                 ) : (
@@ -841,6 +863,10 @@ export default function BaseDataView() {
                 </button>
               </div>
             </div>
+
+            {activeTab === 'time-slots' && canWrite && (
+              <p className="text-sm px-4 py-2">相同参数复用原日历，已有日期、周数或模板不一致时会拒绝覆盖。</p>
+            )}
 
             {/* Toolbar */}
             <div className="px-6 py-3 border-b border-[#F3F4F6] dark:border-[#30363D] flex items-center justify-between">
@@ -1022,7 +1048,7 @@ export default function BaseDataView() {
       </div>
 
       {/* Edit Dialog */}
-      {showEditDialog && (
+      {canWrite && showEditDialog && (
         <div className="fixed inset-0 z-50 flex items-center justify-center">
           <div
             className="absolute inset-0 bg-black/20 backdrop-blur-sm"
@@ -1321,7 +1347,7 @@ export default function BaseDataView() {
         </div>
       )}
       {/* Delete Confirm Dialog */}
-      {showDeleteConfirm && editItem && (
+      {isAdmin && showDeleteConfirm && editItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center">
           <div
             className="absolute inset-0 bg-black/20 backdrop-blur-sm"

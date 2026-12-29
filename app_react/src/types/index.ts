@@ -181,9 +181,9 @@ export interface SchedulerConfig {
   // 最大监考天数上限
   max_days: number;
   // 考试起始日期
-  examStartDate?: string;
+  exam_start_date?: string | null;
   // 考试周数
-  examWeeks?: number;
+  exam_weeks?: number;
   // AB卷同专业集中偏好
   ab_major_preference: boolean;
   // AB卷同专业集中人数均衡容忍度

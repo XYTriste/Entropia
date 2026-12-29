@@ -18,6 +18,7 @@ router = APIRouter()
 
 # 操作类型中文映射
 ACTION_DISPLAY_MAP = {
+    "api_write": "接口写入",
     "teacher_transfer": "教师调剂",
     "change_teacher": "教师变更",
     "adjust_patrol": "监考调整",

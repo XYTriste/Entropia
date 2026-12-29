@@ -11,7 +11,8 @@
 import { useEffect, useRef } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import * as api from '@/api/scheduler'
-import type { SchedulerRunRequest, SchedulerConfig } from '@/api/scheduler'
+import type { SchedulerRunRequest } from '@/api/scheduler'
+import type { SchedulerConfig } from '@/types'
 
 const keys = {
   all: ['scheduler'] as const,
@@ -22,17 +23,6 @@ const keys = {
 export function useRunScheduler() {
   return useMutation({
     mutationFn: (payload: SchedulerRunRequest) => api.runScheduler(payload),
-  })
-}
-
-// ── 变更：应用排考版本 ────────────────────────────────────
-export function useApplyVersion() {
-  const qc = useQueryClient()
-  return useMutation({
-    mutationFn: (versionId: number) => api.applyVersion(versionId),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['exams'] })
-    },
   })
 }
 
@@ -72,6 +62,7 @@ export function useSchedulerStatus(
       return
     }
 
+    lastStatusRef.current = null
     const poll = async () => {
       try {
         const status = await api.getSchedulerStatus(jobId)

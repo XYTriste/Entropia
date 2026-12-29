@@ -1,8 +1,7 @@
 /**
  * 排考结果 API
  * 封装排考结果各维度的数据查询接口
- * 所有查询始终返回当前已发布版本的数据（status=SCHEDULED）
- * 版本切换通过 "应用版本" 接口实现（publish时持久化到exams表）
+ * 指定版本时读取该版本快照，未指定版本时读取现行考表。
  */
 
 import apiClient from './client';
@@ -259,7 +258,17 @@ export interface ScheduleVersion {
   status: string;
   description?: string;
   created_at?: string;
-  success?: boolean;
+  success?: boolean | null;
+  validation_status: 'unverified';
+  publishable: false;
+}
+
+export async function getEngineNotes(versionId: number): Promise<string[] | null> {
+  const { data } = await apiClient.get<ApiResponse<{ snapshot?: { violations?: unknown } | null }>>(
+    `/scheduler/versions/${versionId}`
+  );
+  const notes = data.data.snapshot?.violations;
+  return Array.isArray(notes) && notes.every(note => typeof note === 'string') ? notes : null;
 }
 
 /**

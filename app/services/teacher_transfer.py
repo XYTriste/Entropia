@@ -550,7 +550,7 @@ async def _create_audit_log(
         old_value=json.dumps(old_value, ensure_ascii=False),
         new_value=json.dumps(new_value, ensure_ascii=False),
         reason=reason,
-        operator=operator,
+        operator=db.info.get("operator", operator),
         created_at=datetime.now(CN_TZ),
     )
     db.add(log)

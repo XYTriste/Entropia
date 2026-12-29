@@ -1,3 +1,4 @@
+import { useAccess } from '@/components/SessionGate';
 import { useState, useRef } from 'react';
 import {
   Upload,
@@ -7,7 +8,6 @@ import {
   FileCode,
   Trash2,
   ChevronDown,
-  FileCheck,
   AlertCircle,
   CheckCircle2,
   Loader2,
@@ -41,7 +41,8 @@ const importTypes: Array<{ key: ImportEntity | 'all-in-one'; label: string }> = 
 ];
 
 export default function ImportExportView() {
-  const [importType, setImportType] = useState<ImportEntity>('teachers');
+  const { canWrite, canExport, isAdmin } = useAccess();
+  const [importType, setImportType] = useState<ImportEntity | 'all-in-one'>('teachers');
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<{
@@ -75,18 +76,14 @@ export default function ImportExportView() {
   };
 
   // 下载模板
-  const handleDownloadTemplate = (type: ImportEntity) => {
-    downloadTemplate(type);
-  };
-
-  // 下载全量模板
-  const handleDownloadAllInOne = () => {
-    downloadAllInOneTemplate();
+  const handleDownloadTemplate = (type: ImportEntity | 'all-in-one') => {
+    if (type === 'all-in-one') downloadAllInOneTemplate();
+    else downloadTemplate(type);
   };
 
   // 开始导入
   const handleImport = async () => {
-    if (!uploadedFile) return;
+    if (!canWrite || !uploadedFile) return;
     setImporting(true);
     try {
       if (importType === 'all-in-one') {
@@ -131,6 +128,7 @@ export default function ImportExportView() {
 
   // 清除全部数据
   const handleClearData = async () => {
+    if (!isAdmin) return;
     setClearing(true);
     try {
       const result = await clearAllData(true, true);
@@ -198,7 +196,7 @@ export default function ImportExportView() {
   return (
     <div className="page-container px-4 md:px-6">
       {/* 清除确认弹窗 */}
-      {showClearModal && (
+      {isAdmin && showClearModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
           <div className="glass-card rounded-2xl p-6 w-[420px] space-y-4">
             <div className="flex items-center gap-3">
@@ -206,12 +204,12 @@ export default function ImportExportView() {
                 <AlertCircle size={20} className="text-[#C27A63]" />
               </div>
               <h3 className="text-base font-medium text-[#1F2328] dark:text-[#E6EDF3]">
-                确认清除全部数据
+                确认清除基础资料
               </h3>
             </div>
             <p className="text-sm text-[#8C959F] dark:text-[#8B949E]">
-              此操作将清空所有基础数据（教师、教室、课程、班级、学生、专业、课程-班级关联），
-              <strong className="text-[#C27A63]">不可逆</strong>，操作日志将保留。
+              仅在没有考表和版本时可清空基础资料。保留全部时段、配置和操作日志。
+              <strong className="text-[#C27A63]">清空后无法恢复。</strong>
             </p>
             <div className="flex gap-3 pt-2">
               <button
@@ -238,7 +236,7 @@ export default function ImportExportView() {
         <div className="glass-card rounded-3xl overflow-hidden">
           <div className="px-6 py-4 border-b border-[#F3F4F6] dark:border-[#30363D] flex items-center gap-2">
             <Upload size={18} className="text-[#D4A373]" />
-            <h2 className="font-display text-base font-medium text-[#1F2328] dark:text-[#E6EDF3]">Excel 批量导入</h2>
+            <h2 className="font-display text-base font-medium text-[#1F2328] dark:text-[#E6EDF3]">{canWrite ? 'Excel 批量导入' : '空白模板下载'}</h2>
           </div>
 
           <div className="p-6 space-y-6">
@@ -246,14 +244,14 @@ export default function ImportExportView() {
             <div>
               <div className="text-sm text-[#8C959F] dark:text-[#8B949E] mb-3 flex items-center gap-2">
                 <span className="w-5 h-5 rounded-full bg-[#D4A373]/10 text-[#D4A373] text-xs flex items-center justify-center font-medium">1</span>
-                选择要导入的数据类型并下载模板
+                选择数据类型并下载空白模板
               </div>
 
               {/* 下拉选择 */}
               <div className="relative mb-4">
                 <select
                   value={importType}
-                  onChange={(e) => setImportType(e.target.value as ImportEntity)}
+                  onChange={(e) => setImportType(e.target.value as typeof importType)}
                   className="form-input-glass rounded-xl appearance-none w-full pr-10 text-sm"
                 >
                   {importTypes.map((t) => (
@@ -278,23 +276,17 @@ export default function ImportExportView() {
                     {t.label}模板
                   </button>
                 ))}
-                <button
-                  onClick={handleDownloadAllInOne}
-                  className="px-3 py-2 rounded-xl text-xs bg-white/60 dark:bg-[#21262D]/80 text-[#8C959F] dark:text-[#8B949E] hover:bg-[#F9FAFB] dark:hover:bg-[#21262D] transition-all"
-                >
-                  全量模板
-                </button>
-                <button
+                {isAdmin && <button
                   onClick={() => setShowClearModal(true)}
                   className="px-3 py-2 rounded-xl text-xs bg-[#C27A63]/5 text-[#C27A63] hover:bg-[#C27A63]/10 transition-all"
                 >
-                  清除全部数据
-                </button>
+                  清空基础资料
+                </button>}
               </div>
             </div>
 
             {/* Step 2: Upload */}
-            <div>
+            {canWrite ? <div>
               <div className="text-sm text-[#8C959F] dark:text-[#8B949E] mb-3 flex items-center gap-2">
                 <span className="w-5 h-5 rounded-full bg-[#D4A373]/10 text-[#D4A373] text-xs flex items-center justify-center font-medium">2</span>
                 填写数据后上传 Excel 文件
@@ -317,7 +309,6 @@ export default function ImportExportView() {
                   className="hidden"
                 />
               </div>
-            </div>
 
             {/* File Preview */}
             {uploadedFile && (
@@ -356,6 +347,7 @@ export default function ImportExportView() {
                 </button>
               </div>
             )}
+            </div> : <p className="text-sm">当前账号只能查看资料，无法上传或导入数据。</p>}
 
             {/* Import Result */}
             {importResult && (
@@ -392,13 +384,14 @@ export default function ImportExportView() {
         </div>
 
         {/* Right: Export */}
-        <div className="glass-card rounded-3xl overflow-hidden">
+        {canExport ? <div className="glass-card rounded-3xl overflow-hidden">
           <div className="px-6 py-4 border-b border-[#F3F4F6] dark:border-[#30363D] flex items-center gap-2">
             <Download size={18} className="text-[#6B9B8A]" />
             <h2 className="font-display text-base font-medium text-[#1F2328] dark:text-[#E6EDF3]">数据导出</h2>
           </div>
 
           <div className="p-6 space-y-4">
+            <p className="text-sm text-amber-700 dark:text-amber-300">仅导出现行考表，尚未独立校验。请妥善保管下载文件。</p>
             {/* Excel Export */}
             <button
               onClick={handleExportExcel}
@@ -495,23 +488,10 @@ export default function ImportExportView() {
               <Download size={18} className="text-[#C8CDD3] dark:text-[#484F58] group-hover:text-[#C27A63] transition-colors" />
             </button>
 
-            {/* Worksheet badges */}
-            <div className="pt-4 border-t border-[#F3F4F6] dark:border-[#30363D]">
-              <p className="text-xs text-[#8C959F] dark:text-[#8B949E] mb-3">Excel 工作表说明</p>
-              <div className="flex flex-wrap gap-2">
-                {['排考总览', '教师安排', '教室安排', '班级安排', '课程详情', '约束报告'].map((name) => (
-                  <span
-                    key={name}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs bg-[#F9FAFB] dark:bg-[#21262D] text-[#8C959F] dark:text-[#8B949E]"
-                  >
-                    <FileCheck size={10} className="text-[#6B9B8A]" />
-                    {name}
-                  </span>
-                ))}
-              </div>
-            </div>
           </div>
-        </div>
+        </div> : <div className="glass-card rounded-3xl p-6 text-sm">
+          数据导出仅向导出员和管理员开放。空白模板可供所有账号下载。
+        </div>}
       </div>
     </div>
   );

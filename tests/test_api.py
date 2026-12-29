@@ -16,15 +16,11 @@
 - 错误处理测试 (404、400、422)
 """
 
-import json
-
 import pytest
 from sqlalchemy import select
 
 from app.models import CourseClass, Exam, ExamClassroomClass, ExamTeacher
 from app.models.exam import ExamStatus
-from app.models.schedule_version import ScheduleVersionStatus
-from tests.factories import ScheduleVersionFactory
 
 
 def response_data(response):
@@ -594,58 +590,27 @@ class TestSchedulerAPI:
         assert data["items"][0]["id"] == sample_schedule_version.id
         assert data["items"][0]["status"] == "draft"
 
-    async def test_publish_version(self, client, draft, sample_courses):
-        version_id = draft["result"]["version_id"]
-        data = response_data(await client.post(f"/api/scheduler/apply/{version_id}"))
-        assert data["version_id"] == version_id
-        exams = response_data(await client.get("/api/exams/"))
-        assert exams["total"] == 1
-        exam = exams["items"][0]
-        assert exam["course_id"] == sample_courses[3].id
-        assert len(exam["fixed_teachers"]) == 2
-
-    async def test_archive_version(
-        self, client, db_session, draft, sample_schedule_version
+    async def test_selected_course_draft_cannot_replace_schedule(
+        self, client, draft, sample_courses
     ):
-        """发布新版本会归档此前的发布版本。"""
-        sample_schedule_version.status = ScheduleVersionStatus.PUBLISHED
-        await db_session.flush()
-        response_data(
-            await client.post(f"/api/scheduler/apply/{draft['result']['version_id']}")
-        )
+        result = draft["result"]
+        version_id = result["version_id"]
         versions = response_data(await client.get("/api/scheduler/versions"))
-        statuses = {v["id"]: v["status"] for v in versions["items"]}
-        assert statuses == {
-            sample_schedule_version.id: "archived",
-            draft["result"]["version_id"]: "published",
-        }
-
-    @pytest.mark.xfail(
-        strict=True,
-        raises=pytest.fail.Exception,
-        reason="回滚只更新版本标记，未将历史明细恢复到现行考表",
-    )
-    async def test_rollback_version(self, client, db_session, draft, sample_courses):
-        first_id = draft["result"]["version_id"]
-        response_data(await client.post(f"/api/scheduler/apply/{first_id}"))
-        first = response_data(await client.get(f"/api/scheduler/versions/{first_id}"))
-        snapshot = first["snapshot"]
-        snapshot["exams"][0]["course_id"] = sample_courses[4].id
-        snapshot["exams"][0]["course_name"] = sample_courses[4].name
-        other = ScheduleVersionFactory(data_snapshot=json.dumps(snapshot))
-        db_session.add(other)
-        await db_session.flush()
-        response_data(await client.post(f"/api/scheduler/apply/{other.id}"))
-        assert (
-            response_data(await client.get("/api/exams/"))["items"][0]["course_id"]
-            == sample_courses[4].id
+        detail = response_data(
+            await client.get(f"/api/scheduler/versions/{version_id}")
         )
-        response_data(await client.post(f"/api/scheduler/rollback/{first_id}"))
-        restored = response_data(await client.get("/api/exams/"))
-        (restored_exam,) = restored["items"]
-        if restored_exam["course_id"] == sample_courses[4].id:
-            pytest.fail("回滚成功后仍显示第二版课程")
-        assert restored_exam["course_id"] == sample_courses[3].id
+        assert detail["snapshot"]["scope"] == {
+            "strategy": "full",
+            "course_ids": [sample_courses[3].id],
+        }
+        for item in (result, versions["items"][0], detail):
+            assert item["success"] is True
+            assert item["validation_status"] == "unverified"
+            assert item["publishable"] is False
+        response = await client.post(f"/api/scheduler/apply/{version_id}")
+        assert response.status_code == 409
+        assert "局部" in response.json()["detail"]
+        assert response_data(await client.get("/api/exams/"))["total"] == 0
 
     async def test_missing_version(self, client):
         assert (await client.post("/api/scheduler/apply/99999")).status_code == 404
@@ -734,6 +699,7 @@ class TestExamResultAPI:
         assert data["items"] == []
 
 
+@pytest.mark.usefixtures("legacy_adjustment_routes")
 class TestTeacherTransferAPI:
     """React 调剂页面使用的独立 /transfer 路径。"""
 
@@ -868,7 +834,7 @@ class TestErrorHandling:
         assert (await client.get("/api/nonexistent")).status_code == 404
 
     @pytest.mark.parametrize(
-        "url", ["/api/teachers/", "/api/classrooms/", "/api/adjustments/move-exam-time"]
+        "url", ["/api/teachers/", "/api/classrooms/", "/api/majors/"]
     )
     async def test_missing_required_fields(self, client, url):
         response = await client.post(url, json={})

@@ -9,7 +9,7 @@ import { getKPIData, type KPIDataResponse } from '@/api/kpi';
 
 export interface KPIDataItem {
   label: string;
-  value: number;
+  value: number | null;
   unit: string;
   color: 'blue' | 'green' | 'purple' | 'red' | 'yellow' | 'orange';
   hasAlert?: boolean;
@@ -52,11 +52,11 @@ function transformKPIData(data: KPIDataResponse): KPIDataItem[] {
       color: 'purple',
     },
     {
-      label: '排考冲突告警',
+      label: '冲突校验',
       value: data.conflict_count,
-      unit: '项',
-      color: 'red',
-      hasAlert: data.conflict_count > 0,
+      unit: data.conflict_count === null ? '' : '项',
+      color: 'yellow',
+      hasAlert: (data.conflict_count ?? 0) > 0,
     },
     {
       label: '考生人次流量',

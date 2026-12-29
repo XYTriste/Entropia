@@ -26,6 +26,8 @@ from app.models.major import Major
 from app.models.student import Student
 from app.models.teacher import Teacher
 from app.models.time_slot import TimeSlot
+from app.services.data_guard import guard_template_change
+from app.services.time_slot_templates import TEMPLATE_KEYS, template_key_query
 from app.utils.validators import (
     validate_csv_classroom_row,
     validate_csv_course_class_row,
@@ -529,10 +531,11 @@ async def validate_all_data(db: AsyncSession) -> dict[str, Any]:
                 warnings.append(f"课程 '{c.name}' 没有关联任何班级")
 
     # 6. 检查时段表是否已初始化
-    result = await db.execute(select(TimeSlot))
-    time_slots = result.scalars().all()
-    if not time_slots:
-        warnings.append("时段表为空，系统将自动初始化默认时段")
+    templates = (await db.execute(template_key_query())).all()
+    if not templates:
+        warnings.append("时段表为空或没有周模板，请核对并补齐时段模板")
+    elif len(templates) != len(TEMPLATE_KEYS) or set(templates) != TEMPLATE_KEYS:
+        warnings.append("时段模板缺失、重复或编码不正确，请核对周一至周五 T1–T4")
 
     return {
         "valid": len(errors) == 0,
@@ -919,9 +922,12 @@ async def _import_time_slots_from_rows(db: AsyncSession, rows: list[dict]) -> Im
         report.add_error(f"缺少必要列: {missing}")
         return report
 
-    # 预加载已有时段 (day_of_week, slot_code) -> bool
-    result = await db.execute(select(TimeSlot))
-    existing_keys = {(ts.day_of_week, ts.slot_code) for ts in result.scalars().all()}
+    await guard_template_change(db)
+    templates = (await db.execute(template_key_query())).all()
+    existing_keys = set(templates)
+    if len(templates) != len(existing_keys) or not existing_keys.issubset(TEMPLATE_KEYS):
+        report.add_error("已有时段模板重复或编码错误，请先核对。")
+        return report
 
     slots_to_create = []
     for line_no, row in enumerate(rows, 2):
@@ -935,7 +941,7 @@ async def _import_time_slots_from_rows(db: AsyncSession, rows: list[dict]) -> Im
             continue
 
         slot_code = str(row["slot_code"]).strip().upper()
-        if slot_code not in {"T1", "T2", "T3", "T4"}:
+        if (dow, slot_code) not in TEMPLATE_KEYS:
             report.add_error(f"第{line_no}行: slot_code 必须是 T1/T2/T3/T4 之一")
             continue
 

@@ -6,9 +6,9 @@
 """
 
 from functools import lru_cache
-from typing import List
+from typing import Annotated, List, Literal
 
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.db_url import ENV_FILE, database_url
@@ -28,11 +28,24 @@ def get_ai_settings() -> AISettings:
     return AISettings()
 
 
+AccountName = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,50}$")]
+Role = Literal["viewer", "operator", "exporter", "admin"]
+
+
+class Account(BaseModel):
+    """每人单独签发随机访问码，只在服务端保存摘要。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+    role: Role
+    token_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", repr=False)
+
+
 class Settings(BaseSettings):
     """应用全局配置类"""
 
     model_config = SettingsConfigDict(
         env_prefix="SCHEDULER_",
+        hide_input_in_errors=True,
         env_file=ENV_FILE,
         env_file_encoding="utf-8",
         extra="ignore",
@@ -72,6 +85,7 @@ class Settings(BaseSettings):
     LOG_FORMAT: str = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 
     # 安全
+    ACCOUNTS: dict[AccountName, Account] = Field(default_factory=dict, repr=False)
     SECRET_KEY: str = Field(default="", repr=False)
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
 

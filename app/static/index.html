@@ -178,6 +178,16 @@
         #chatPanelBody.expanded { display: flex; }
         #chatMessages { flex: 1; overflow-y: auto; background: #F9FAFB; }
     </style>
+    <style>
+        body:not([data-role]) :is(#mainContent, .top-navbar),
+        body:not([data-role="admin"]) :is([data-page="auditLogs"], #embeddedChatPanel, #btnBatchDelete, [onclick*=".deleteItem("], [onclick*=".clearAllData("], [onclick*=".initTimeSlots("]),
+        body:not([data-role="admin"]):not([data-role="operator"]) :is([data-page="scheduler"], [onclick*="scheduler"], [onclick*=".openAddModal("], [onclick*=".editItem("], [onclick*=".goToImportPage("], #importPanel),
+        body:not([data-role="admin"]):not([data-role="exporter"]) :is([onclick*=".export"], #exportPanel),
+        body[data-role="viewer"] [data-page="importExport"] { display: none !important; }
+        [data-page="adjustments"], [data-page="transfer"], [onclick*="nav.to('adjustments')"] { display: none !important; }
+        #accessNotice { color: #754d12; background: #fffbeb; border-bottom: 1px solid #fde68a;
+            padding: 10px 24px; font-size: 14px; line-height: 1.6; }
+    </style>
 </head>
 <body>
     <!-- Toast Container -->
@@ -231,6 +241,7 @@
             </div>
         </div>
     </nav>
+    <div id="accessNotice" role="status">正在验证账号，请使用管理员签发的访问码登录。</div>
 
     <!-- Main Content Area -->
     <main class="p-6" id="mainContent">
@@ -240,7 +251,7 @@
             <div class="flex items-center justify-between mb-3">
                 <h1 class="text-xl font-bold text-gray-800">仪表盘</h1>
                 <div class="flex items-center gap-2">
-                    <button class="btn btn-primary" onclick="App.pages.scheduler()">
+                    <button class="btn btn-primary" onclick="App.nav.to('scheduler')">
                         <i class="fas fa-magic"></i> 一键排考
                     </button>
                     <button class="btn btn-success" onclick="App.handlers.exportExcel()">
@@ -932,7 +943,7 @@
             </div>
             <div class="grid grid-cols-2 gap-5">
                 <!-- Import Section -->
-                <div class="card">
+                <div id="importPanel" class="card">
                     <div class="card-header">
                         <h3 class="font-semibold text-gray-800"><i class="fas fa-file-import text-primary mr-2"></i>Excel 批量导入</h3>
                     </div>
@@ -976,13 +987,13 @@
                                     <i class="fas fa-download"></i> 时段模板
                                 </button>
                                 <button class="btn btn-warning btn-xs" onclick="App.handlers.initTimeSlots()">
-                                    <i class="fas fa-sync-alt"></i> 重置标准时段
+                                    <i class="fas fa-sync-alt"></i> 补齐标准时段
                                 </button>
                                 <button class="btn btn-success btn-xs" onclick="App.handlers.downloadTemplate('all-in-one')">
                                     <i class="fas fa-file-excel"></i> 全量模板
                                 </button>
                                 <button class="btn btn-danger btn-xs" onclick="App.handlers.clearAllData()">
-                                    <i class="fas fa-trash-alt"></i> 清除全部数据
+                                    <i class="fas fa-trash-alt"></i> 清除基础资料
                                 </button>
                             </div>
                         </div>
@@ -1044,7 +1055,7 @@
                     </div>
                 </div>
                 <!-- Export Section -->
-                <div class="card">
+                <div id="exportPanel" class="card">
                     <div class="card-header">
                         <h3 class="font-semibold text-gray-800"><i class="fas fa-file-export text-success mr-2"></i>数据导出</h3>
                     </div>
@@ -1069,7 +1080,7 @@
                                     </div>
                                     <div class="flex-1">
                                         <div class="font-medium text-gray-800 text-sm">JSON 导出</div>
-                                        <div class="text-xs text-gray-500 mt-0.5">导出完整的排考数据为JSON格式</div>
+                                        <div class="text-xs text-gray-500 mt-0.5">导出现行考表，分发前请核对内容</div>
                                     </div>
                                     <i class="fas fa-download text-gray-400"></i>
                                 </div>
@@ -1081,7 +1092,7 @@
                                     </div>
                                     <div class="flex-1">
                                         <div class="font-medium text-gray-800 text-sm">SQL 导出</div>
-                                        <div class="text-xs text-gray-500 mt-0.5">导出排考数据为SQL INSERT语句</div>
+                                        <div class="text-xs text-gray-500 mt-0.5">仅导出部分业务记录，无法恢复完整数据库</div>
                                     </div>
                                     <i class="fas fa-download text-gray-400"></i>
                                 </div>
@@ -1167,6 +1178,6 @@
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/styles/github.min.css">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
 
-    <script src="/static/js/app.js?v=68"></script>
+    <script src="/static/js/app.js?v=69"></script>
 </body>
 </html>

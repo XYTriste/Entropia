@@ -1,4 +1,4 @@
-"""通过当前 /api/adjustments 路由校验调整、调剂、撤销及审计。"""
+"""隔离外层临时暂停策略，继续测试调整、调剂、撤销及审计业务。"""
 
 import json
 
@@ -14,6 +14,9 @@ from app.utils.validators import (
     validate_hc05_teacher_max_slots,
     validate_hc06_patrol_teacher_count,
 )
+
+
+pytestmark = pytest.mark.usefixtures("legacy_adjustment_routes")
 
 
 @pytest.fixture
@@ -175,11 +178,13 @@ class TestAdjustTimeSlot:
         )
         response = await client.get("/api/audit-logs/")
         assert response.status_code == 200
-        (log,) = response.json()["data"]["items"]
+        entries = response.json()["data"]["items"]
+        assert {item["action"] for item in entries} == {"move_exam_time", "api_write"}
+        (log,) = [item for item in entries if item["action"] == "move_exam_time"]
         assert log["action"] == "move_exam_time"
         assert log["entity_type"] == "exam"
         assert log["entity_id"] == sample_exam.id
-        assert log["operator"] == "admin"
+        assert log["operator"] == "test-admin"
         assert log["reason"] == "监考安排变更"
         assert log["created_at"]
         assert json.loads(log["old_value"])["time_slot_id"] == initial

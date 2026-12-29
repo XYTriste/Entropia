@@ -149,7 +149,8 @@ exam-scheduler/
 | `SCHEDULER_DATABASE_HOST`、`SCHEDULER_DATABASE_PORT` | 配合 `POSTGRES_USER`、`POSTGRES_PASSWORD`、`POSTGRES_DB` 使用。有主机时优先于 URL |
 | `SCHEDULER_DATABASE_URL` | 异步 PostgreSQL 连接（`postgresql+asyncpg://`） |
 | `SCHEDULER_DATABASE_SYNC_URL` | 同步 PostgreSQL 连接（`postgresql://`），用于 Alembic 和脚本 |
-| `SCHEDULER_SECRET_KEY` | JWT 签名密钥（生产环境必须修改） |
+| `SCHEDULER_ACCOUNTS` | 个人账号、角色与随机访问码摘要，见 [账号指南](docs/access-control.md) |
+| `SCHEDULER_SECRET_KEY` | 保留配置，不能用于登录 |
 | `SCHEDULER_DEBUG` | 调试模式（生产环境必须设为 `false`） |
 
 **注意**：`docker-compose.yml` 内部使用服务名 `db` 作为主机名，而非 `localhost`。`.env.example` 中同时提供了宿主机和容器内两种配置示例。
@@ -353,7 +354,7 @@ Makefile 中已封装：`make lint` 和 `make format`。
 
 ### 11.1 Docker 安全
 
-- Dockerfile 使用多阶段构建（builder + runtime），减小最终镜像体积。
+- Dockerfile 使用多阶段构建（builder、test、runtime），减小最终镜像体积。
 - runtime 阶段创建非 root 用户 `scheduler` 运行应用。
 - 安装最小系统依赖（`libgomp1`、`curl`）。
 - 健康检查：`curl -f http://localhost:8000/api/health`，连续 3 次失败标记为 unhealthy。
@@ -373,11 +374,11 @@ Makefile 中已封装：`make lint` 和 `make format`。
 
 ## 十二、已知问题与注意事项
 
-1. **审计日志为空**：`audit_logs` 表存在，但当前各路由未在增删改操作中显式写入审计记录（P2 待优化项）。
+1. **操作追踪**　业务路由统一鉴权。写入和导出操作关联账号，其他访问结果记入服务日志。
 2. **前端中文乱码**：部分接口返回中文偶尔出现乱码（控制台正常），可能与编码配置有关。
 3. **排考同步执行**：当前排考引擎在请求线程中同步运行，大数量级时应改为后台 Celery 任务（P3 待优化）。
-4. **排考结果必须先应用**：自动排考生成的是 `schedule_versions` 草稿，必须调用 **"应用此排考结果"**（`/api/scheduler/apply/{id}`）才会将数据写入 `exams` / `exam_classrooms` / `exam_teachers` / `patrol_teachers` 表。否则排考结果页面和导出 Excel 将为空。
-5. **时段数据是前置条件**：`time_slots` 表必须有 20 条模板数据（`exam_date IS NULL`，周一到周五每天 4 场）。排考前需根据起始日期生成具体考试时段（调用 `POST /api/time-slots/generate`）。模板缺失时按迁移指南核对备份并用初始化脚本补齐，避免页面重置删除已有时段。
+4. **现行考表只读**　第二阶段允许审阅草稿，暂不发布、回滚、微调或调剂。没有独立校验结果时显示未校验。
+5. **时段数据是前置条件**：`time_slots` 表必须有 20 条模板数据（`exam_date IS NULL`，周一到周五每天 4 场）。排考前需根据起始日期生成具体考试时段（调用 `POST /api/time-slots/generate`）。模板缺失时按迁移指南核对备份并用初始化脚本补齐，网页只能补齐缺失模板，已有日期时段或版本时会拒绝补齐。
 6. **CONTEXT.md 与 PROGRESS.md**：这两个文件是前一轮会话留下的上下文备忘录，记录了特定 bug 的修复过程和数据库实际数据。修改排考引擎前应优先阅读 `CONTEXT.md`。
 
 ---

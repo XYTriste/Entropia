@@ -10,7 +10,7 @@ from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import Enum, create_engine, inspect, select
+from sqlalchemy import Enum, create_engine, inspect
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
@@ -19,16 +19,11 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
 from app.db_url import database_url
-from app.models import Base, TimeSlot
+from app.models import Base
+from app.services.time_slot_templates import init_time_slots_sync
 
 DATE_REVISION = "6884e3d3c637"
 AB_REVISION = "a3957421712f"
-SLOTS = (
-    ("T1", "08:30", "10:10", True),
-    ("T2", "10:20", "12:00", False),
-    ("T3", "14:00", "15:40", True),
-    ("T4", "15:50", "17:30", False),
-)
 
 
 def migration_config(connection: Connection) -> Config:
@@ -82,30 +77,6 @@ def legacy_revision(connection: Connection) -> str:
                         raise RuntimeError(f"{table.name}.{col.name} 枚举不匹配，拒绝接管。")
 
     return candidate
-
-
-def init_time_slots_sync(session: Session) -> int:
-    """只补缺失模板；已经生成的考试日期、历史引用与自定义模板均保留。"""
-    existing = session.execute(
-        select(TimeSlot.day_of_week, TimeSlot.slot_code).where(TimeSlot.exam_date.is_(None))
-    ).all()
-    keys = set(existing)
-    expected = {(day, code) for day in range(1, 6) for code, *_ in SLOTS}
-    if len(existing) != len(keys) or not keys.issubset(expected):
-        raise RuntimeError("时段模板重复或不符合周一至周五 T1–T4，需先核对。")
-    for day in range(1, 6):
-        for code, start, end, continuous in SLOTS:
-            if (day, code) not in keys:
-                session.add(
-                    TimeSlot(
-                        day_of_week=day,
-                        slot_code=code,
-                        start_time=start,
-                        end_time=end,
-                        is_continuous=continuous,
-                    )
-                )
-    return len(expected - keys)
 
 
 def initialize(connection: Connection, *, check: bool = False, adopt: str | None = None) -> str:

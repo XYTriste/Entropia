@@ -4,7 +4,9 @@ KPI 数据接口
 提供仪表盘所需的各项 KPI 指标数据。
 """
 
-from fastapi import APIRouter
+import logging
+
+from fastapi import APIRouter, HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,7 +34,7 @@ async def get_kpi_data():
     - 未安排考试场次
     - 教室利用率
     - 监考教师分配率
-    - 排考冲突告警（暂返回 0）
+    - 排考校验状态（尚无完整校验结果）
     - 考生人次流量
     - 平均考场负载
     """
@@ -96,8 +98,8 @@ async def get_kpi_data():
             )
             total_exam_sessions_count = total_exam_sessions.scalar() or 0
 
-            # 6. 排考冲突告警（暂返回 0，后续可接入冲突检测算法）
-            conflict_count = 0
+            # 6. 缺少校验结果时不能以 0 代替。
+            conflict_count = None
 
             # 7. 考生人次流量 = 所有已排考考试的学生人数之和
             student_flow = await session.execute(
@@ -130,17 +132,12 @@ async def get_kpi_data():
                     "classroom_utilization": classroom_utilization,
                     "teacher_assignment_rate": teacher_assignment_rate,
                     "conflict_count": conflict_count,
+                    "validation_status": "unverified",
                     "student_flow": student_flow_count,
                     "avg_classroom_load": avg_classroom_load_percent,
                 },
                 "message": "success"
             }
-    except Exception as e:
-        import traceback
-        error_detail = traceback.format_exc()
-        print(f"KPI API Error: {error_detail}")
-        return {
-            "code": 500,
-            "data": None,
-            "message": f"Error: {str(e)}"
-        }
+    except Exception as exc:
+        logging.getLogger(__name__).exception("读取排考统计失败")
+        raise HTTPException(500, "无法读取排考统计，请联系管理员。") from exc

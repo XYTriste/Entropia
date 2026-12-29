@@ -16,20 +16,19 @@ import {
   ChevronsUpDown,
   Trash2,
   AlertCircle,
-  AlertTriangle,
-  CheckCircle2,
-  Loader2,
   CalendarDays,
 } from 'lucide-react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import RollingNumber from '@/components/RollingNumber';
 import ExportModal, { type ExportFormat } from '@/components/ExportModal';
-import { getExamOverviewMatrix, getPatrolMatrix, getTeacherGanttData, getClassroomMatrix, getBatchClassSchedule, getCourseExams, getScheduleVersions, getTeacherDayDistribution } from '@/api/results';
+import { getEngineNotes, getExamOverviewMatrix, getPatrolMatrix, getTeacherGanttData, getClassroomMatrix, getBatchClassSchedule, getCourseExams, getScheduleVersions, getTeacherDayDistribution } from '@/api/results';
 import { getCourses } from '@/api/courses';
-import { deleteScheduleVersion, applyVersion } from '@/api/scheduler';
+import { deleteScheduleVersion } from '@/api/scheduler';
+import { useAccess } from '@/components/SessionGate';
+import EngineNotes from '@/components/EngineNotes';
 import apiClient from '@/api/client';
-import { examSchedules, teachers, classrooms, classesData, courses, daysOfWeek, slotCodes, slotLabels } from '@/data/mock';
+import { slotLabels } from '@/data/mock';
 import type { ResultPanelType } from '@/types';
 
 const navItems: { key: ResultPanelType; label: string; icon: typeof BarChart3 }[] = [
@@ -50,6 +49,7 @@ const patrolColors: Record<string, string> = {
 };
 
 export default function ResultsView() {
+  const { canExport, isAdmin } = useAccess();
   const [currentPanel, setCurrentPanel] = useState<ResultPanelType>('overview');
   const [activeVersionId, setActiveVersionId] = useState<number | null>(null);
   const [searchQuery] = useState('');
@@ -58,17 +58,12 @@ export default function ResultsView() {
   const [expandedClassrooms, setExpandedClassrooms] = useState<Set<string>>(new Set());
   const [expandedClass, setExpandedClass] = useState<number | null>(null);
   const [overviewModal, setOverviewModal] = useState<{ date: string; slot: string } | null>(null);
-  const [showAllVersions, setShowAllVersions] = useState(false);
+  const [showAllVersions, setShowAllVersions] = useState(true);
   const [deleteModal, setDeleteModal] = useState<{
     open: boolean;
     versionId: number;
     versionNo: string;
     status: string;
-  } | null>(null);
-  const [applyConfirmModal, setApplyConfirmModal] = useState<{
-    open: boolean;
-    versionId: number;
-    versionNo: string;
   } | null>(null);
   const [exportModalOpen, setExportModalOpen] = useState(false);
 
@@ -76,6 +71,7 @@ export default function ResultsView() {
 
   // 导出处理函数
   const handleExport = useCallback(async (format: ExportFormat, versionId: number | null) => {
+    if (!canExport) return;
     try {
       const params = versionId ? `?version_id=${versionId}` : '';
       let url = '';
@@ -117,7 +113,7 @@ export default function ResultsView() {
     } catch (error: any) {
       toast.error(error?.response?.data?.detail || '导出失败');
     }
-  }, []);
+  }, [canExport]);
 
   // 下载 Blob 文件
   const downloadBlob = (blob: Blob, filename: string) => {
@@ -171,11 +167,17 @@ export default function ResultsView() {
     queryFn: getScheduleVersions,
   });
 
-  // 删除版本 mutation
+  const { data: engineNotes, isLoading: notesLoading } = useQuery({
+    queryKey: ['engineNotes', activeVersionId],
+    queryFn: () => getEngineNotes(activeVersionId!),
+    enabled: activeVersionId !== null,
+  });
+
+  // 仅管理员可以删除草稿。
   const deleteVersionMutation = useMutation({
     mutationFn: (versionId: number) => deleteScheduleVersion(versionId),
-    onSuccess: (data, versionId) => {
-      toast.success(`版本已删除${data.deleted_exams > 0 ? `，同时删除了 ${data.deleted_exams} 条考试记录` : ''}`);
+    onSuccess: (_, versionId) => {
+      toast.success('草稿已删除');
       // 关闭确认对话框
       setDeleteModal(null);
       // 如果删除的是当前选中版本，需要切换到其他版本
@@ -196,27 +198,10 @@ export default function ResultsView() {
     },
   });
 
-  // 应用版本 mutation
-  const applyVersionMutation = useMutation({
-    mutationFn: (versionId: number) => applyVersion(versionId),
-    onSuccess: () => {
-      toast.success('版本已应用，排考结果已更新');
-      // 刷新版本列表和所有面板数据
-      refetchVersions();
-      queryClient.invalidateQueries({ queryKey: ['examOverviewMatrix'] });
-      queryClient.invalidateQueries({ queryKey: ['teacherGanttData'] });
-      queryClient.invalidateQueries({ queryKey: ['classroomMatrix'] });
-      queryClient.invalidateQueries({ queryKey: ['patrolMatrix'] });
-      queryClient.invalidateQueries({ queryKey: ['batchClassSchedule'] });
-      queryClient.invalidateQueries({ queryKey: ['teacherDayDistribution'] });
-    },
-    onError: (error: any) => {
-      toast.error(error?.response?.data?.detail || error?.message || '应用失败');
-    },
-  });
-
   // 刷新所有面板数据
   const refreshAllPanels = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ['scheduleVersions'] });
+    queryClient.invalidateQueries({ queryKey: ['engineNotes'] });
     queryClient.invalidateQueries({ queryKey: ['examOverviewMatrix'] });
     queryClient.invalidateQueries({ queryKey: ['teacherGanttData'] });
     queryClient.invalidateQueries({ queryKey: ['classroomMatrix'] });
@@ -227,19 +212,14 @@ export default function ResultsView() {
     toast.success('数据已刷新');
   }, [queryClient]);
 
-  // 过滤后的版本列表：默认只显示已发布版本
   const filteredVersions = useMemo(() => {
     if (!versionsData) return [];
-    if (showAllVersions) return versionsData;
-    // 只显示 published 或 latest 状态的版本
-    return versionsData.filter((v: any) => v.status === 'published' || v.status === 'latest');
+    return showAllVersions ? versionsData : versionsData.filter(v => v.status === 'published');
   }, [versionsData, showAllVersions]);
 
-  // 设置默认选中的版本
   useEffect(() => {
-    if (filteredVersions.length > 0 && !activeVersionId) {
-      const active = filteredVersions.find((v: any) => v.status === 'published');
-      setActiveVersionId(active?.id || filteredVersions[0].id);
+    if (activeVersionId && !filteredVersions.some(v => v.id === activeVersionId)) {
+      setActiveVersionId(null);
     }
   }, [filteredVersions, activeVersionId]);
 
@@ -523,8 +503,8 @@ export default function ResultsView() {
     <div className="page-container px-4 md:px-6">
       <div className="max-w-[1600px] mx-auto flex flex-col md:flex-row gap-4 md:gap-5" style={{ minHeight: 'calc(100vh - 140px)' }}>
         {/* Left Sidebar */}
-        <nav className="hidden md:block w-[260px] flex-shrink-0">
-          <div className="glass-card rounded-3xl p-4 sticky top-24">
+        <nav className="w-full md:w-[260px] flex-shrink-0">
+          <div className="glass-card rounded-3xl p-4 md:sticky md:top-24">
             <div className="px-3 py-2 mb-3">
               <h2 className="font-display text-base font-medium text-[#1F2328] dark:text-[#E6EDF3]">排考结果</h2>
             </div>
@@ -535,81 +515,20 @@ export default function ResultsView() {
                 value={activeVersionId || ''}
                 onChange={(e) => {
                   const versionId = Number(e.target.value);
-                  setActiveVersionId(versionId);
+                    setActiveVersionId(versionId || null);
                 }}
                 className="form-input-glass rounded-xl appearance-none w-full pr-10 text-sm"
                 disabled={!filteredVersions || filteredVersions.length === 0}
               >
-                {filteredVersions && filteredVersions.length > 0 ? (
-                  filteredVersions.map((v: any) => {
-                    // 转换 UTC 时间到中国时区
-                    const localTime = v.created_at
-                      ? new Date(v.created_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
-                      : '';
-                    return (
-                      <option key={v.id} value={v.id}>
-                        {v.version_no} {v.status === 'published' ? '(已应用)' : `(${localTime})`}
-                      </option>
-                    );
-                  })
-                ) : (
-                  <option value="">加载中...</option>
-                )}
+                  <option value="">现行考表（未校验）</option>
+                  {filteredVersions.map(v => (
+                    <option key={v.id} value={v.id}>
+                      {v.version_no} · {v.status === 'published' ? '已发布' : v.status === 'draft' ? '草稿' : '历史版本'}
+                    </option>
+                  ))}
               </select>
               <ChevronDown size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-[#C8CDD3] dark:text-[#484F58] pointer-events-none" />
             </div>
-
-            {/* 失败版本警告 */}
-            {activeVersionId && versionsData && (
-              (() => {
-                const v = versionsData.find((v: any) => v.id === activeVersionId);
-                if (v && v.success === false) {
-                  return (
-                    <div className="mb-4 p-3 bg-[#C27A63]/10 border border-[#C27A63]/20 rounded-xl">
-                      <div className="flex items-start gap-2">
-                        <AlertTriangle size={16} className="text-[#C27A63] shrink-0 mt-0.5" />
-                        <div>
-                          <p className="text-sm font-medium text-[#C27A63]">
-                            这是一个排考失败的版本
-                          </p>
-                          <p className="text-xs text-[#C27A63]/80 mt-0.5">
-                            结果仅供参考，无任何监考老师
-                          </p>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                }
-                return null;
-              })()
-            )}
-
-            {/* 应用此版本按钮 - 仅当选中版本不是已发布状态时显示 */}
-            {activeVersionId && currentVersionStatus && currentVersionStatus !== 'published' && (
-              <button
-                onClick={() => {
-                  if (activeVersionId && versionsData) {
-                    const version = versionsData.find((v: any) => v.id === activeVersionId);
-                    if (version) {
-                      setApplyConfirmModal({
-                        open: true,
-                        versionId: version.id,
-                        versionNo: version.version_no,
-                      });
-                    }
-                  }
-                }}
-                disabled={applyVersionMutation.isPending}
-                className="w-full flex items-center justify-center gap-2 px-3 py-2 mb-3 bg-[#6B9B8A] hover:bg-[#5A8A79] text-white rounded-xl text-sm font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                {applyVersionMutation.isPending ? (
-                  <Loader2 size={14} className="animate-spin" />
-                ) : (
-                  <CheckCircle2 size={14} />
-                )}
-                应用此版本
-              </button>
-            )}
 
             {/* 显示所有版本切换 */}
             <button
@@ -647,7 +566,7 @@ export default function ResultsView() {
             </div>
 
             {/* 删除当前版本按钮 - 放在课程详情按钮下方，保持安全距离 */}
-            {activeVersionId && (
+            {isAdmin && activeVersionId && currentVersionStatus === 'draft' && (
               <button
                 onClick={() => {
                   const currentVersion = versionsData?.find((v: any) => v.id === activeVersionId);
@@ -663,7 +582,7 @@ export default function ResultsView() {
                 className="w-full flex items-center gap-2 px-3 py-1.5 mt-6 text-xs text-[#C27A63] hover:bg-[#C27A63]/10 rounded-lg transition-colors"
               >
                 <Trash2 size={12} />
-                删除当前版本
+                删除当前草稿
               </button>
             )}
           </div>
@@ -671,6 +590,17 @@ export default function ResultsView() {
 
         {/* Main View */}
         <div className="flex-1 min-w-0">
+          <div className="glass-card rounded-2xl p-4 mb-4 text-sm" aria-live="polite">
+            {activeVersionId ? (
+              <>
+                {versionsData?.find(v => v.id === activeVersionId)?.success === false &&
+                  <p className="mb-2 text-red-600 dark:text-red-300">引擎报告排考异常，部分安排可能缺失。</p>}
+                {notesLoading ? '未校验 · 正在读取引擎提示…' : <EngineNotes notes={engineNotes ?? null} />}
+              </>
+            ) : (
+              <p>现行考表未校验，冲突数未知。应用、回滚、微调和调剂已暂停。</p>
+            )}
+          </div>
           {renderPanel()}
         </div>
 
@@ -693,7 +623,7 @@ export default function ResultsView() {
         )}
 
         {/* 删除版本确认对话框 */}
-        {deleteModal?.open && (
+      {isAdmin && deleteModal?.open && deleteModal.status === 'draft' && (
           <div className="fixed inset-0 z-50 flex items-center justify-center">
             <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={() => setDeleteModal(null)} />
             <div className="relative glass-card rounded-3xl p-6 w-[420px] max-w-[90vw]">
@@ -708,16 +638,7 @@ export default function ResultsView() {
               <p className="text-sm text-[#8C959F] dark:text-[#8B949E] mb-2">
                 确定要删除版本 <span className="font-medium text-[#1F2328] dark:text-[#E6EDF3]">{deleteModal.versionNo}</span> 吗？
               </p>
-              {deleteModal.status === 'published' && (
-                <p className="text-xs text-[#C27A63] mb-4 p-2 bg-[#C27A63]/5 rounded-lg">
-                  ⚠️ 这是已发布版本，删除将同时清空所有关联的考试数据（监考安排、教室分配等）。
-                </p>
-              )}
-              {deleteModal.status === 'draft' && (
-                <p className="text-xs text-[#8C959F] dark:text-[#8B949E] mb-4">
-                  这是草稿版本，删除后不可恢复。
-                </p>
-              )}
+              <p className="text-sm text-[#C27A63]">删除草稿后无法恢复。</p>
               <div className="flex gap-3">
                 <button
                   onClick={() => setDeleteModal(null)}
@@ -737,71 +658,16 @@ export default function ResultsView() {
           </div>
         )}
 
-        {/* 应用版本确认对话框 */}
-        {applyConfirmModal?.open && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center">
-            <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={() => setApplyConfirmModal(null)} />
-            <div className="relative glass-card rounded-3xl p-6 w-[420px] max-w-[90vw]">
-              <div className="flex items-center gap-3 mb-4">
-                <div className="w-10 h-10 rounded-full bg-[#6B9B8A]/10 flex items-center justify-center">
-                  <AlertCircle size={20} className="text-[#6B9B8A]" />
-                </div>
-                <h3 className="font-display text-lg font-medium text-[#1F2328] dark:text-[#E6EDF3]">
-                  确认应用版本
-                </h3>
-              </div>
-              <p className="text-sm text-[#8C959F] dark:text-[#8B949E] mb-2">
-                确定要应用版本 <span className="font-medium text-[#1F2328] dark:text-[#E6EDF3]">{applyConfirmModal.versionNo}</span> 吗？
-              </p>
-              <p className="text-xs text-[#C27A63] mb-4 p-2 bg-[#C27A63]/5 rounded-lg">
-                应用后，当前排考结果将被覆盖并归档，后续可在「显示所有版本」中找到并还原为应用版本。
-              </p>
-              {applyConfirmModal && versionsData && (
-                (() => {
-                  const v = versionsData.find((v: any) => v.id === applyConfirmModal.versionId);
-                  if (v && v.success === false) {
-                    return (
-                      <p className="text-sm font-bold text-[#C27A63] mb-4 p-3 bg-[#C27A63]/10 border border-[#C27A63]/30 rounded-lg">
-                        ⚠️ 当前版本是一个没有安排监考老师的废弃版本，你确定要使用吗？
-                      </p>
-                    );
-                  }
-                  return null;
-                })()
-              )}
-              <div className="flex gap-3">
-                <button
-                  onClick={() => setApplyConfirmModal(null)}
-                  className="flex-1 px-4 py-2.5 bg-white/60 dark:bg-[#21262D]/80 text-[#8C959F] dark:text-[#8B949E] rounded-xl text-sm font-medium transition-all hover:bg-[#F3F4F6] dark:hover:bg-[#30363D]"
-                >
-                  取消
-                </button>
-                <button
-                  onClick={() => {
-                    if (applyConfirmModal) {
-                      setApplyConfirmModal(null);
-                      applyVersionMutation.mutate(applyConfirmModal.versionId);
-                    }
-                  }}
-                  disabled={applyVersionMutation.isPending}
-                  className="flex-1 px-4 py-2.5 bg-[#6B9B8A] hover:bg-[#5A8A79] text-white rounded-xl text-sm font-medium transition-all disabled:opacity-50"
-                >
-                  {applyVersionMutation.isPending ? '应用中...' : '确认应用'}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* 导出对话框 */}
+      {canExport && exportModalOpen && (!activeVersionId || currentVersionStatus === 'published') && (
         <ExportModal
-          open={exportModalOpen}
+          open
           onClose={() => setExportModalOpen(false)}
           versionId={activeVersionId}
-          versionNo={filteredVersions.find((v: any) => v.id === activeVersionId)?.version_no || ''}
+          versionNo={filteredVersions.find(v => v.id === activeVersionId)?.version_no || ''}
           versionStatus={currentVersionStatus}
           onExport={handleExport}
         />
+      )}
 
         {/* Right Stats Panel */}
         <aside className="hidden md:block w-[280px] flex-shrink-0">
@@ -852,13 +718,17 @@ export default function ResultsView() {
                 <RefreshCw size={14} />
                 刷新数据
               </button>
-              <button
-                onClick={() => setExportModalOpen(true)}
-                className="w-full btn-amber text-sm flex items-center justify-center gap-2"
-              >
-                <Download size={14} />
-                导出结果
-              </button>
+              {canExport && (activeVersionId && currentVersionStatus !== 'published' ? (
+                <p className="text-xs">草稿和归档仅供查看，暂不支持导出。</p>
+              ) : (
+                <button
+                  onClick={() => setExportModalOpen(true)}
+                  className="w-full btn-amber text-sm flex items-center justify-center gap-2"
+                >
+                  <Download size={14} />
+                  导出结果
+                </button>
+              ))}
             </div>
           </div>
         </aside>

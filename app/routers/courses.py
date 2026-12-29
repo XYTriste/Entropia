@@ -23,6 +23,7 @@ from app.models.exam_classroom import ExamClassroom
 from app.models.exam_classroom_class import ExamClassroomClass
 from app.models.exam_teacher import ExamTeacher
 from app.schemas.course import CourseClassLink, CourseCreate, CourseResponse, CourseUpdate
+from app.services.data_guard import guard_delete
 
 router = APIRouter()
 
@@ -447,6 +448,7 @@ async def unlink_class_from_course(
     if not cc:
         raise HTTPException(status_code=404, detail="关联记录不存在")
 
+    await guard_delete(db, CourseClass, [cc.id])
     await db.delete(cc)
     await db.commit()
 

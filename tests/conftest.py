@@ -29,6 +29,9 @@ for settings_class in (Settings, AISettings):
     settings_class.model_config["env_file"] = None
 
 from app.main import app
+from app.access import pause_adjustments
+from app.config import get_settings
+from scripts.create_account import issue_account
 from app.services import adjustment_service, teacher_transfer
 from app.database import get_db
 from app.models import (
@@ -122,8 +125,30 @@ async def db_session(engine) -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
+@pytest.fixture
+def legacy_adjustment_routes(monkeypatch):
+    """仅在旧业务回归中隔离临时暂停策略，避免遗失尚未修复的缺陷用例。"""
+    async def legacy_routes():
+        return None
+
+    monkeypatch.setitem(app.dependency_overrides, pause_adjustments, legacy_routes)
+
+
+@pytest.fixture
+def access_codes(monkeypatch):
+    accounts = {}
+    codes = {}
+    for role in ("viewer", "operator", "exporter", "admin"):
+        name = f"test-{role}"
+        code, entry = issue_account(name, role)
+        accounts.update(entry)
+        codes[role] = (name, code)
+    monkeypatch.setattr(get_settings(), "ACCOUNTS", accounts)
+    return codes
+
+
 @pytest_asyncio.fixture(scope="function")
-async def client(db_session, monkeypatch) -> AsyncGenerator[AsyncClient, None]:
+async def client(db_session, monkeypatch, access_codes) -> AsyncGenerator[AsyncClient, None]:
     """提供 FastAPI 异步 HTTP 客户端，依赖注入覆盖数据库连接"""
     async def override_get_db():
         try:
@@ -135,7 +160,9 @@ async def client(db_session, monkeypatch) -> AsyncGenerator[AsyncClient, None]:
 
     monkeypatch.setitem(app.dependency_overrides, get_db, override_get_db)
     monkeypatch.setattr("app.routers.kpi.AsyncSessionLocal", async_sessionmaker(db_session.bind))
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", auth=access_codes["admin"]
+    ) as ac:
         yield ac
 
 
