@@ -5,6 +5,7 @@
 import apiClient from './client';
 import type { ApiResponse } from './types';
 import type { SchedulerConfig } from '@/types';
+import type { ValidationFields } from './validation';
 
 // 请求/响应类型
 export interface SchedulerRunRequest {
@@ -22,15 +23,13 @@ export interface SchedulerRunResponse {
   job_id: string;
   status: 'pending' | 'running' | 'completed' | 'failed' | 'completed_with_violations';
   created_at?: string;
-  result?: {
+  result?: ValidationFields & {
     version_id: number;
     version_no: string;
     success: boolean;
     exams_scheduled: number;
     violations: string[];
     solve_time: string;
-    validation_status: 'unverified';
-    publishable: false;
   } | null;
   error?: string;
 }

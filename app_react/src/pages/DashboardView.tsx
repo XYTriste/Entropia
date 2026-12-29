@@ -402,7 +402,7 @@ export default function DashboardView() {
                 <p className="flex items-center justify-center gap-2 font-medium text-amber-700 dark:text-amber-300">
                   <AlertTriangle size={18} /> 未校验
                 </p>
-                <p>草稿和现行考表尚未完成独立校验，冲突数未知。请逐项核对班级、考场和监考安排。</p>
+                <p>现行考表的冲突数未知。可在排考结果页按版本查看草稿生成时的独立校验报告。</p>
                 <p>应用、回滚、手动微调及调剂已暂停。</p>
               </div>
             </div>

@@ -88,6 +88,8 @@ async def test_concurrent_calendars_and_drafts(pg_sessions, access_codes):
             assert response.status_code == 200
             job = response.json()["data"]
             assert job["status"] == "completed", job
+            assert job["result"]["validation_status"] == "passed"
+            assert job["result"]["publishable"] is False
             return job["result"]["version_id"]
 
         first, second = await asyncio.gather(create_draft(), create_draft())

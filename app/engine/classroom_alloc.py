@@ -19,10 +19,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from models import Class, Classroom
 
 
 # ============================================================
@@ -50,6 +47,8 @@ def allocate_classrooms(
     classrooms: list,
     excluded_room_ids: set[int] | None = None,
     priority_rules: list[dict] | None = None,
+    *,
+    compact: bool = False,
 ) -> list[ClassroomAssignment]:
     """
     为学生分配教室，支持班级拆分。
@@ -59,6 +58,7 @@ def allocate_classrooms(
         classes: 需要分配的班级列表（每个Class含student_count）
         classrooms: 可用教室列表（每个Classroom含capacity）
         excluded_room_ids: 已排除（被占用）的教室ID集合
+        compact: 岗位紧张时，优先利用已开考场的余座，再开新室
 
     返回:
         ClassroomAssignment列表，表示每个教室分配的班级片段
@@ -78,7 +78,9 @@ def allocate_classrooms(
 
     total_capacity: int = sum(r.capacity for r in active_rooms)
     total_students_actual: int = sum(c.student_count for c in classes)
-    if total_capacity < total_students_actual:
+    if student_count != total_students_actual or total_capacity < total_students_actual:
+        return []
+    if any(c.student_count <= 0 for c in classes):
         return []
 
     # --------------------------------------------------------
@@ -89,13 +91,13 @@ def allocate_classrooms(
             for rule in priority_rules:
                 for pattern in rule["patterns"]:
                     if _match_priority(room.name, pattern):
-                        return (rule["priority"], -room.capacity)
+                        return (rule["priority"], -room.capacity, room.id)
         # 默认优先级：未配置时 5-2xx 优先于 5-3xx
         if room.name.startswith("5-2"):
-            return (1, -room.capacity)
+            return (1, -room.capacity, room.id)
         if room.name.startswith("5-3"):
-            return (2, -room.capacity)
-        return (float("inf"), -room.capacity)
+            return (2, -room.capacity, room.id)
+        return (float("inf"), -room.capacity, room.id)
 
     room_states: list[dict] = []
     for r in sorted(active_rooms, key=_room_sort_key):
@@ -112,7 +114,7 @@ def allocate_classrooms(
     # 步骤3: 阶段一 —— 尽量完整分配（不拆分）
     # --------------------------------------------------------
     # 班级按人数降序，大班级优先获得大教室
-    sorted_classes = sorted(classes, key=lambda c: c.student_count, reverse=True)
+    sorted_classes = sorted(classes, key=lambda c: (-c.student_count, c.id))
     unplaced: list = []
 
     for c in sorted_classes:
@@ -130,10 +132,10 @@ def allocate_classrooms(
             other_count = len(rs["class_ids"])
             if other_count == 0:
                 # 空教室，最高优先级
-                score = (0, -rs["remaining"])
+                score = (int(compact), -rs["remaining"])
             elif other_count == 1:
                 # 已有1个其他班级，次优先级
-                score = (1, -rs["remaining"])
+                score = (int(not compact), -rs["remaining"])
             else:
                 # 已有2个其他班级（HC-03限制）
                 continue
@@ -181,25 +183,17 @@ def allocate_classrooms(
             if total_rem < c.student_count:
                 continue
 
-            # 尽量平均拆分
-            base = c.student_count // num_chunks
-            remainder = c.student_count % num_chunks
-            sizes = [base + (1 if i < remainder else 0) for i in range(num_chunks)]
-
-            # 大片段配大教室，检查是否每份都能放入
-            can_fit = True
-            for size, rs in zip(sorted(sizes, reverse=True), selected):
-                if size > rs["remaining"]:
-                    can_fit = False
-                    break
-
-            if can_fit:
-                for size, rs in zip(sorted(sizes, reverse=True), selected):
-                    rs["remaining"] -= size
-                    rs["class_ids"].add(c.id)
-                    rs["assignments"].append((c, size))
-                placed = True
-                break
+            # 先给余座少的考场分配，每次只取均分份额与余座的较小值。
+            # 例如 50 人、40 和 10 座可排成 40+10，两个 30 座仍排成 25+25。
+            left = c.student_count
+            for parts, rs in zip(range(num_chunks, 0, -1), reversed(selected)):
+                size = min(rs["remaining"], left // parts)
+                rs["remaining"] -= size
+                rs["class_ids"].add(c.id)
+                rs["assignments"].append((c, size))
+                left -= size
+            placed = True
+            break
 
         if not placed:
             return []

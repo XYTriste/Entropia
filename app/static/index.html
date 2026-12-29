@@ -236,7 +236,7 @@
             <!-- Right Side Actions -->
             <div class="flex items-center gap-2">
                 <span class="badge badge-info" id="currentVersionBadge">
-                    <i class="fas fa-code-branch mr-1"></i>版本 <span id="currentVersion">--</span>
+                    <i class="fas fa-code-branch mr-1"></i>最近生成 <span id="currentVersion">--</span>
                 </span>
             </div>
         </div>
@@ -404,7 +404,7 @@
                         </div>
                         <div>
                             <div class="text-2xl font-bold text-gray-800" id="statVersion">--</div>
-                            <div class="text-xs text-gray-500">当前排考版本</div>
+                            <div class="text-xs text-gray-500">最近生成的排考版本</div>
                         </div>
                     </div>
                 </div>
@@ -535,9 +535,9 @@
                             <div class="form-group">
                                 <label class="form-label">排考策略</label>
                                 <select class="form-select" id="schedulerStrategy">
-                                    <option value="all">全部课程</option>
-                                    <option value="public">仅公共课</option>
-                                    <option value="major">仅专业课</option>
+                                    <option value="full">全部已选课程</option>
+                                    <option value="public_only">已选课程中的公共课</option>
+                                    <option value="major_only">已选课程中的专业课</option>
                                 </select>
                             </div>
                             <div class="form-group">
@@ -553,10 +553,7 @@
                                     </label>
                                 </div>
                             </div>
-                            <div class="form-group">
-                                <label class="form-label">最大求解时间（秒）</label>
-                                <input type="number" class="form-input" id="schedulerTimeout" value="300" min="30" max="3600">
-                            </div>
+                            <p class="text-xs text-gray-500 mb-3">本次只生成所选范围的草稿并执行独立校验，暂不发布。</p>
                             <div class="form-group">
                                 <label class="form-label">流动监考分组规则</label>
                                 <div class="text-xs text-gray-500 bg-gray-50 rounded p-2 space-y-1">
@@ -662,9 +659,9 @@
                     <!-- Result Panel -->
                     <div class="card mt-4" id="schedulerResultPanel" style="display: none;">
                         <div class="card-header">
-                            <h3 class="font-semibold text-gray-800"><i class="fas fa-check-circle text-success mr-2"></i>排考结果</h3>
+                            <h3 class="font-semibold text-gray-800"><i class="fas fa-clipboard-list mr-2"></i>草稿生成结果</h3>
                         </div>
-                        <div class="card-body" id="schedulerResultBody"></div>
+                        <div class="card-body" id="schedulerResultBody" aria-live="polite"></div>
                     </div>
                 </div>
             </div>
@@ -672,17 +669,25 @@
 
         <!-- ==================== 4. 排考结果 ==================== -->
         <section id="page-results" class="page-section">
-            <div class="flex items-center justify-between mb-5">
-                <h1 class="text-xl font-bold text-gray-800">排考结果</h1>
-                <div class="flex items-center gap-2">
-                    <select class="form-select" id="resultVersionSelect" style="width: 160px;" onchange="App.handlers.switchVersion()">
-                        <option value="">最新版本</option>
+            <h1 class="text-xl font-bold text-gray-800 mb-4">排考结果</h1>
+            <div class="card mb-5">
+                <div class="card-body">
+                    <label class="form-label" for="resultVersionSelect">按版本查看草稿生成时的独立校验</label>
+                    <select class="form-select" id="resultVersionSelect" onchange="App.handlers.switchVersion()">
+                        <option value="">请选择排考版本</option>
                     </select>
+                    <div id="resultValidationReport" class="mt-3 text-sm break-words" aria-live="polite"></div>
+                </div>
+            </div>
+            <div class="flex items-center justify-between mb-5">
+                <h2 class="text-lg font-bold text-gray-800">现行考表 · 未校验</h2>
+                <div class="flex items-center gap-2">
                     <button class="btn btn-success btn-sm" onclick="App.handlers.exportExcel()">
-                        <i class="fas fa-file-excel"></i> 导出Excel
+                        <i class="fas fa-file-excel"></i> 导出现行考表
                     </button>
                 </div>
             </div>
+            <p class="text-sm text-gray-600 mb-4">下方视图和导出均使用现行考表，不随上方校验报告切换。</p>
             <!-- View Mode Tabs -->
             <div class="flex border-b border-gray-200 mb-4" id="resultsSubTabs">
                 <div class="sub-tab active" data-view="overview"><i class="fas fa-th mr-1"></i>总览视图</div>

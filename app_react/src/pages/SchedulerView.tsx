@@ -23,6 +23,7 @@ import {
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import EngineNotes from '@/components/EngineNotes';
+import { readDraftReview, validationLabel } from '@/api/validation';
 import { requestError } from '@/api/client';
 import { getCourses } from '@/api/courses';
 import { runScheduler, getSchedulerConfig, saveSchedulerConfig, type SchedulerRunResponse } from '@/api/scheduler';
@@ -158,7 +159,8 @@ export default function SchedulerView() {
     }
     setShowResults(true);
     setSchedulerResult(result);
-    setLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] 已保存草稿 ${result.version_no}，尚未独立校验。`]);
+    const label = validationLabel(readDraftReview(result).status);
+    setLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] 已保存草稿 ${result.version_no}，${label}。`]);
     queryClient.invalidateQueries({ queryKey: ['scheduleVersions'] });
   };
 
@@ -350,7 +352,7 @@ export default function SchedulerView() {
           </div>
           <span className="status-badge-info self-start sm:self-auto">
             <Settings size={12} />
-            仅生成草稿 · 未校验
+            仅生成草稿 · 暂停发布
           </span>
         </div>
 
@@ -372,9 +374,9 @@ export default function SchedulerView() {
                       onChange={(e) => setConfig({ ...config, strategy: e.target.value as typeof config.strategy })}
                       className="form-input-glass rounded-xl appearance-none w-full pr-10"
                     >
-                      <option value="all">全部分配</option>
-                      <option value="public_only">只分公共课</option>
-                      <option value="major_only">只分专业课</option>
+                      <option value="all">全部已选课程</option>
+                      <option value="public_only">已选课程中的公共课</option>
+                      <option value="major_only">已选课程中的专业课</option>
                     </select>
                     <ChevronDown size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-[#C8CDD3] dark:text-[#484F58] pointer-events-none" />
                   </div>
@@ -758,7 +760,7 @@ export default function SchedulerView() {
                   {schedulerResult.success ? '引擎已完成计算' : '引擎报告排考异常，可能存在缺项'}。
                   已安排 {schedulerResult.exams_scheduled} 门课程，用时 {schedulerResult.solve_time}。
                 </p>
-                <EngineNotes notes={schedulerResult.violations} />
+                <EngineNotes review={readDraftReview(schedulerResult)} />
 
                 {/* Result Actions */}
                 <div className="flex gap-3">
@@ -810,20 +812,25 @@ export default function SchedulerView() {
       <ScheduleDetailModal
         open={showDetailModal}
         onClose={() => setShowDetailModal(false)}
-        versionId={schedulerResult?.version_id}
+        result={schedulerResult}
       />
     </div>
   );
 }
 
 // 详细结果对话框组件
-function ScheduleDetailModal({ open, onClose, versionId }: { open: boolean; onClose: () => void; versionId?: number }) {
+function ScheduleDetailModal({ open, onClose, result }: {
+  open: boolean;
+  onClose: () => void;
+  result: SchedulerRunResponse['result'];
+}) {
+  const versionId = result?.version_id;
   const [expandedSlots, setExpandedSlots] = useState<Set<string>>(new Set());
 
   const { data: matrixData, isLoading } = useQuery<OverviewMatrixResponse>({
     queryKey: ['scheduleDetailMatrix', versionId],
     queryFn: () => getExamOverviewMatrix(versionId),
-    enabled: open,
+    enabled: open && Boolean(versionId),
   });
 
   // 按日期和时段组织数据
@@ -919,7 +926,7 @@ function ScheduleDetailModal({ open, onClose, versionId }: { open: boolean; onCl
     });
   };
 
-  if (!open) return null;
+  if (!open || !result) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center">
@@ -931,7 +938,7 @@ function ScheduleDetailModal({ open, onClose, versionId }: { open: boolean; onCl
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-[#F3F4F6] dark:border-[#30363D]">
           <h2 className="font-display text-lg font-medium text-[#1F2328] dark:text-[#E6EDF3]">
-            排考草稿明细 · 未校验
+            排考草稿 {result.version_no} 明细
           </h2>
           <button
             onClick={onClose}
@@ -943,6 +950,7 @@ function ScheduleDetailModal({ open, onClose, versionId }: { open: boolean; onCl
 
         {/* Content */}
         <div className="flex-1 overflow-y-auto p-6">
+          <div className="mb-5"><EngineNotes review={readDraftReview(result)} /></div>
           {isLoading ? (
             <div className="flex items-center justify-center py-12 text-[#8C959F]">
               <Loader2 size={24} className="animate-spin mr-2" />

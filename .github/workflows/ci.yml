@@ -53,4 +53,5 @@ jobs:
           cache: npm
           cache-dependency-path: app_react/package-lock.json
       - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: node --test src/validation.test.mjs
       - run: npm run build

@@ -22,7 +22,8 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import RollingNumber from '@/components/RollingNumber';
 import ExportModal, { type ExportFormat } from '@/components/ExportModal';
-import { getEngineNotes, getExamOverviewMatrix, getPatrolMatrix, getTeacherGanttData, getClassroomMatrix, getBatchClassSchedule, getCourseExams, getScheduleVersions, getTeacherDayDistribution } from '@/api/results';
+import { getDraftReview, getExamOverviewMatrix, getPatrolMatrix, getTeacherGanttData, getClassroomMatrix, getBatchClassSchedule, getCourseExams, getScheduleVersions, getTeacherDayDistribution } from '@/api/results';
+import { validationLabel } from '@/api/validation';
 import { getCourses } from '@/api/courses';
 import { deleteScheduleVersion } from '@/api/scheduler';
 import { useAccess } from '@/components/SessionGate';
@@ -167,9 +168,9 @@ export default function ResultsView() {
     queryFn: getScheduleVersions,
   });
 
-  const { data: engineNotes, isLoading: notesLoading } = useQuery({
-    queryKey: ['engineNotes', activeVersionId],
-    queryFn: () => getEngineNotes(activeVersionId!),
+  const { data: review, isLoading: reviewLoading } = useQuery({
+    queryKey: ['draftReview', activeVersionId],
+    queryFn: () => getDraftReview(activeVersionId!),
     enabled: activeVersionId !== null,
   });
 
@@ -201,7 +202,7 @@ export default function ResultsView() {
   // 刷新所有面板数据
   const refreshAllPanels = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: ['scheduleVersions'] });
-    queryClient.invalidateQueries({ queryKey: ['engineNotes'] });
+    queryClient.invalidateQueries({ queryKey: ['draftReview'] });
     queryClient.invalidateQueries({ queryKey: ['examOverviewMatrix'] });
     queryClient.invalidateQueries({ queryKey: ['teacherGanttData'] });
     queryClient.invalidateQueries({ queryKey: ['classroomMatrix'] });
@@ -523,7 +524,7 @@ export default function ResultsView() {
                   <option value="">现行考表（未校验）</option>
                   {filteredVersions.map(v => (
                     <option key={v.id} value={v.id}>
-                      {v.version_no} · {v.status === 'published' ? '已发布' : v.status === 'draft' ? '草稿' : '历史版本'}
+                      {v.version_no} · {v.status === 'published' ? '已发布' : v.status === 'draft' ? '草稿' : '历史版本'} · {validationLabel(v.validation_status)}
                     </option>
                   ))}
               </select>
@@ -595,7 +596,9 @@ export default function ResultsView() {
               <>
                 {versionsData?.find(v => v.id === activeVersionId)?.success === false &&
                   <p className="mb-2 text-red-600 dark:text-red-300">引擎报告排考异常，部分安排可能缺失。</p>}
-                {notesLoading ? '未校验 · 正在读取引擎提示…' : <EngineNotes notes={engineNotes ?? null} />}
+                {reviewLoading ? '正在读取生成时的校验报告…' : review
+                  ? <EngineNotes review={review} />
+                  : <p>无法读取该版本的校验报告，请刷新重试。发布和回滚仍暂停。</p>}
               </>
             ) : (
               <p>现行考表未校验，冲突数未知。应用、回滚、微调和调剂已暂停。</p>

@@ -605,8 +605,10 @@ class TestSchedulerAPI:
         }
         for item in (result, versions["items"][0], detail):
             assert item["success"] is True
-            assert item["validation_status"] == "unverified"
+            assert item["validation_status"] == "passed"
             assert item["publishable"] is False
+        assert detail["validation"] == detail["snapshot"]["validation"] == result["validation"]
+        assert result["validation"] == {"valid": True, "issues": []}
         response = await client.post(f"/api/scheduler/apply/{version_id}")
         assert response.status_code == 409
         assert "局部" in response.json()["detail"]

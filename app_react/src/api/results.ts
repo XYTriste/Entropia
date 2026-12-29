@@ -6,6 +6,7 @@
 
 import apiClient from './client';
 import type { ApiResponse } from './types';
+import { readDraftReview, type ReviewSource, type ValidationFields } from './validation';
 
 // ============================================================
 // 总览矩阵
@@ -252,23 +253,20 @@ export async function getTeacherDayDistribution(versionId?: number | null): Prom
 // 排考版本
 // ============================================================
 
-export interface ScheduleVersion {
+export interface ScheduleVersion extends Omit<ValidationFields, 'validation'> {
   id: number;
   version_no: string;
   status: string;
   description?: string;
   created_at?: string;
   success?: boolean | null;
-  validation_status: 'unverified';
-  publishable: false;
 }
 
-export async function getEngineNotes(versionId: number): Promise<string[] | null> {
-  const { data } = await apiClient.get<ApiResponse<{ snapshot?: { violations?: unknown } | null }>>(
+export async function getDraftReview(versionId: number) {
+  const { data } = await apiClient.get<ApiResponse<ReviewSource>>(
     `/scheduler/versions/${versionId}`
   );
-  const notes = data.data.snapshot?.violations;
-  return Array.isArray(notes) && notes.every(note => typeof note === 'string') ? notes : null;
+  return readDraftReview(data.data);
 }
 
 /**

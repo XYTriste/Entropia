@@ -143,3 +143,19 @@ def test_rebalance_with_max_days():
 
     for tid, days in days_per_teacher.items():
         assert len(days) <= 2, f"Teacher {tid} works {len(days)} days > max_days 2"
+
+
+def test_rebalance_counts_two_mondays_separately():
+    """三场和一场分在两个周一，均分为两场会违反一天的硬上限。"""
+    teachers = [FakeTeacher(i, 4) for i in (1, 2)]
+    exams = []
+    for i, day in enumerate(["2026-06-01"] * 3 + ["2026-06-08"]):
+        slot = FakeTimeSlot(id=i, day_of_week=1)
+        slot.exam_date = day
+        exams.append(FakeExam(i, slot, {100: 1}))
+
+    rebalance_fixed_teachers(exams, teachers, max_days=1, time_limit_seconds=2)
+
+    assigned = [e.teacher_assignments[0].teacher_id for e in exams]
+    assert set(assigned) == {1, 2}
+    assert assigned[0] == assigned[1] == assigned[2] != assigned[3]

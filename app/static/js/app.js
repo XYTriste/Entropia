@@ -101,6 +101,93 @@ const App = {
   // 批量选择状态
   selectedIds: [],
 
+  validation: {
+    label(status) {
+      if (status === 'passed') return '独立校验通过';
+      if (status === 'failed') return '独立校验未通过';
+      return '未校验';
+    },
+    // 只展示排考资源编号和日期节次。禁止直接展开任意对象字段。
+    objectSummary(objects) {
+      if (!objects || typeof objects !== 'object') return '';
+      const parts = [];
+      const labels = { course: '课程', class: '班级', classroom: '考场', teacher: '教师', exam: '考试', time_slot: '时段' };
+      const addIds = (label, value) => {
+        const values = Array.isArray(value) ? value : [value];
+        const ids = values.filter(id => Number.isSafeInteger(id) || (typeof id === 'string' && /^\d+$/.test(id)));
+        if (ids.length) parts.push(label + ' #' + ids.join('、#'));
+      };
+      for (const [key, label] of Object.entries(labels)) {
+        addIds(label, objects[key + '_id'] ?? objects[key + '_ids']);
+      }
+      const entity = objects.entity;
+      if (typeof entity === 'string' && [...Object.values(labels), '教室'].includes(entity)) {
+        if (objects.id == null) parts.push(entity);
+        else addIds(entity, objects.id);
+      }
+      const days = Array.isArray(objects.days) ? objects.days : [objects.day];
+      const dates = days.filter(day => typeof day === 'string' && /^(?:\d{4}-\d{2}-\d{2}|周[1-7一二三四五六日])$/.test(day));
+      if (dates.length) parts.push(dates.join('、'));
+      if (typeof objects.slot_code === 'string' && /^T\d+$/.test(objects.slot_code)) parts.push(objects.slot_code);
+      return parts.join(' · ');
+    },
+    displayValue(value) {
+      const scalar = item => {
+        if (item === null) return '无';
+        if (typeof item === 'boolean') return item ? '是' : '否';
+        if (typeof item === 'number' || typeof item === 'string') return String(item) || '空字符串';
+        return '未提供';
+      };
+      return Array.isArray(value) ? value.map(scalar).join('、') || '空列表' : scalar(value);
+    },
+    // 版本列表仅给出状态。任务及版本详情还需同时具备对应的报告才能显示通过。
+    read(source) {
+      const report = source.validation === undefined ? source.snapshot?.validation : source.validation;
+      const issues = Array.isArray(report?.issues) ? report.issues : null;
+      let status = 'unverified';
+      if (source.validation_status === 'failed') status = 'failed';
+      else if (source.validation_status === 'passed' && report?.valid === true && issues?.length === 0) status = 'passed';
+      const notes = source.violations ?? source.snapshot?.violations;
+      const errors = status === 'failed' && issues ? issues.map(issue => ({
+        code: typeof issue?.code === 'string' ? issue.code : '',
+        message: typeof issue?.message === 'string' && issue.message.trim() ? issue.message.trim() : '此项错误缺少说明。',
+        objects: App.validation.objectSummary(issue?.objects),
+        actual: App.validation.displayValue(issue?.actual),
+        required: App.validation.displayValue(issue?.required),
+      })) : [];
+      const messages = new Set(errors.map(issue => issue.message));
+      const extraNotes = Array.isArray(notes)
+        ? notes.filter(note => typeof note === 'string' && note.trim() && !messages.has(note.trim()))
+        : null;
+      return { status, issues: errors, notes: extraNotes };
+    },
+    render({ status, issues, notes }) {
+      const escape = App.utils.escapeHtml;
+      const color = status === 'passed' ? 'text-success' : status === 'failed' ? 'text-danger' : 'text-warning';
+      let html = `<p class="font-semibold ${color} my-2">${App.validation.label(status)} · 暂停发布和回滚</p>`;
+      html += status === 'unverified'
+        ? '<p>缺少可用的独立校验报告，冲突情况未知。</p>'
+        : '<p>校验仅覆盖生成当时选定的课程，可能只含部分考试。即使通过也不能发布，现行考表保持不变。</p>';
+      if (status === 'failed') {
+        html += issues.length
+          ? `<details open class="my-2"><summary>校验错误（${issues.length} 项）</summary>
+            <ol class="list-decimal ml-6 mt-1 max-h-64 overflow-auto space-y-2 break-words">${issues.map(issue => `
+              <li>${escape(issue.message)} <code class="text-xs">${escape(issue.code)}</code>
+                ${issue.objects ? '<p class="mt-1 text-xs text-gray-600">' + escape(issue.objects) + '</p>' : ''}
+                <p class="mt-1 flex flex-wrap gap-x-5 text-xs">
+                  <span>实际值 <strong>${escape(issue.actual)}</strong></span>
+                  <span>要求 <strong>${escape(issue.required)}</strong></span>
+                </p>
+              </li>`).join('')}</ol></details>`
+          : '<p>未能读取错误明细，请核对草稿。</p>';
+      }
+      if (!notes) return html + '<p>无法读取该版本的引擎提示。</p>';
+      if (!notes.length) return html + '<p>没有其他引擎提示。</p>';
+      return html + `<details open class="my-2"><summary>引擎提示（${notes.length} 条）</summary>
+        <ul class="list-disc ml-6 mt-1 max-h-56 overflow-auto">${notes.map(note => '<li>' + escape(note) + '</li>').join('')}</ul></details>`;
+    },
+  },
+
   // ==========================================
   // API 请求封装
   // ==========================================
@@ -462,7 +549,7 @@ const App = {
               </div>
               <div class="flex-1 min-w-0">
                 <div class="text-sm text-gray-800 truncate">排考版本 ${App.utils.escapeHtml(v.version_no || 'V' + v.id)} - ${App.utils.escapeHtml(v.description || '')}</div>
-                <div class="text-xs text-gray-500">系统 · ${App.utils.formatDateTime(v.created_at)}</div>
+                <div class="text-xs text-gray-500">${App.validation.label(v.validation_status)} · ${App.utils.formatDateTime(v.created_at)}</div>
               </div>
               <span class="badge ${statusBadge[v.status] || 'badge-info'} flex-shrink-0">${statusMap[v.status] || v.status}</span>
             </div>
@@ -660,14 +747,22 @@ const App = {
 
     // ---- 排考结果 ----
     async results() {
-      // Load versions for version selector
+      const select = document.getElementById('resultVersionSelect');
+      const panel = document.getElementById('resultValidationReport');
+      select.innerHTML = '<option value="">请选择排考版本</option>';
+      panel.textContent = '正在读取版本列表…';
       try {
         const versions = await App.api.getList('/scheduler/versions');
         App.cache.versions = versions;
-        const select = document.getElementById('resultVersionSelect');
-        select.innerHTML = '<option value="">最新版本</option>' +
-          (versions || []).map(v => `<option value="${v.id}">${App.utils.escapeHtml(v.version_name || v.version_number || 'V' + v.id)}</option>`).join('');
-      } catch { /* ignore */ }
+        for (const version of versions) {
+          const state = version.status === 'draft' ? '草稿' : version.status === 'published' ? '已发布' : '历史版本';
+          const label = App.validation.label(version.validation_status);
+          select.add(new Option(`${version.version_no || 'V' + version.id} · ${state} · ${label}`, String(version.id)));
+        }
+        panel.textContent = versions.length ? '选择版本可查看校验错误和引擎提示。' : '暂无排考版本。';
+      } catch {
+        panel.textContent = '无法读取版本列表，请稍后重试。';
+      }
       // Load current view
       await App.handlers.switchResultView(App.currentResultView);
     },
@@ -1346,8 +1441,7 @@ const App = {
     },
     async startScheduler() {
       const strategy = document.getElementById('schedulerStrategy').value;
-      const timeout = parseInt(document.getElementById('schedulerTimeout').value) || 300;
-      const courseIds = Array.from(App.scheduler.selectedCourses);
+      const courseIds = Array.from(App.scheduler.selectedCourses, Number);
       if (courseIds.length === 0) { App.utils.showToast('请至少选择一门课程', 'warning'); return; }
 
       document.getElementById('schedulerProgressPanel').style.display = 'block';
@@ -1362,15 +1456,21 @@ const App = {
         const enableContinuity = document.getElementById('enableDayContinuityConstraint')?.checked ?? true;
         const maxDaysLimit = document.getElementById('maxDaysLimit')?.value || '3';
         const result = await App.api.post('/scheduler/run', {
-          course_ids: courseIds, strategy, timeout,
+          course_ids: courseIds, strategy,
           fixed_teachers_per_room: parseInt(fixedTeachers),
           enable_max_days_constraint: enableMaxDays,
           enable_day_continuity_constraint: enableContinuity,
           max_days: parseInt(maxDaysLimit),
         });
-        const jobId = result.data ? result.data.job_id : result.job_id;
-        App.scheduler.jobId = jobId;
-        App.handlers.pollSchedulerStatus(jobId);
+        const job = result.data || result;
+        App.scheduler.jobId = job.job_id;
+        if (job.status === 'completed' || job.status === 'completed_with_violations') {
+          App.handlers.onSchedulerComplete(job);
+        } else if (job.status === 'failed') {
+          App.handlers.onSchedulerFailed(job);
+        } else {
+          App.handlers.pollSchedulerStatus(job.job_id);
+        }
       } catch (e) {
         App.utils.showToast('启动排考失败: ' + e.message, 'error');
         document.getElementById('btnStartScheduler').disabled = false;
@@ -1421,17 +1521,17 @@ const App = {
     },
     onSchedulerComplete(status) {
       const result = status.result || {};
-      const warnings = Array.isArray(result.violations) ? result.violations : [];
+      const review = App.validation.read(result);
       document.getElementById('btnStartScheduler').disabled = false;
       document.getElementById('btnStartScheduler').innerHTML = '<i class="fas fa-play"></i> 开始自动排考';
       document.getElementById('schedulerResultPanel').style.display = 'block';
+      document.getElementById('schedulerProgressPanel').style.display = 'none';
       document.getElementById('schedulerResultBody').innerHTML = `
-        <div class="font-semibold text-warning mb-2">已保存草稿 · 未校验</div>
-        <div class="text-sm text-gray-600">版本 ${App.utils.escapeHtml(result.version_no || '--')} · 已排 ${Number(result.exams_scheduled) || 0} 场 · 耗时 ${App.utils.escapeHtml(result.solve_time || '--')}</div>
-        <p class="my-2 text-sm">尚未完成独立校验，暂停发布。现行考表保持不变。</p>
-        ${warnings.length ? '<strong>引擎提示</strong><ul class="list-disc ml-4">' + warnings.map(item => '<li>' + App.utils.escapeHtml(String(item)) + '</li>').join('') + '</ul>' : ''}
+        <div class="text-sm text-gray-600">已保存草稿 ${App.utils.escapeHtml(String(result.version_no || '--'))} · 已排 ${Number(result.exams_scheduled) || 0} 门课程 · 耗时 ${App.utils.escapeHtml(String(result.solve_time || '--'))}</div>
+        ${result.success === false ? '<p class="text-danger">引擎报告排考异常，部分安排可能缺失。</p>' : ''}
+        ${App.validation.render(review)}
       `;
-      App.utils.showToast('草稿已保存，未校验。', 'warning');
+      App.utils.showToast('已保存草稿 · ' + App.validation.label(review.status) + '，暂停发布。', review.status === 'passed' ? 'info' : 'warning');
       // 刷新课程列表以更新排考状态
       App.api.getList('/courses/').then(courses => {
         App.scheduler.courses = courses;
@@ -1441,13 +1541,14 @@ const App = {
     },
     onSchedulerFailed(status) {
       const result = status.result || {};
+      document.getElementById('schedulerProgressPanel').style.display = 'none';
       document.getElementById('btnStartScheduler').disabled = false;
       document.getElementById('btnStartScheduler').innerHTML = '<i class="fas fa-play"></i> 开始自动排考';
       document.getElementById('schedulerResultPanel').style.display = 'block';
       document.getElementById('schedulerResultBody').innerHTML = `
         <div class="flex items-center gap-2 mb-3"><i class="fas fa-exclamation-circle text-danger text-xl"></i><span class="font-semibold text-gray-800">排考失败</span></div>
         <div class="text-sm text-danger mb-2">${App.utils.escapeHtml(status.error || result.error || '未知错误')}</div>
-        ${result.violations && result.violations.length ? `<div class="text-sm text-gray-600"><strong>冲突分析:</strong><ul class="list-disc ml-4 mt-1">${result.violations.map(c => `<li>${App.utils.escapeHtml(c)}</li>`).join('')}</ul></div>` : ''}
+        ${status.result ? App.validation.render(App.validation.read(result)) : ''}
       `;
       App.utils.showToast('自动排考失败', 'error');
     },
@@ -1977,9 +2078,22 @@ const App = {
         document.getElementById('courseDetailContainer').innerHTML = '<div class="card mb-4"><div class="card-body empty-state"><i class="fas fa-book"></i><p>加载课程详情失败</p></div></div>';
       }
     },
-    switchVersion() {
-      const versionId = document.getElementById('resultVersionSelect').value;
-      App.utils.showToast('切换版本: ' + (versionId || '最新'), 'info');
+    async switchVersion() {
+      const select = document.getElementById('resultVersionSelect');
+      const panel = document.getElementById('resultValidationReport');
+      const versionId = select.value;
+      if (!versionId) {
+        panel.textContent = '选择版本可查看校验错误和引擎提示。';
+        return;
+      }
+      panel.textContent = '正在读取生成时的校验报告…';
+      try {
+        const { data } = await App.api.get('/scheduler/versions/' + encodeURIComponent(versionId));
+        if (select.value !== versionId) return;
+        panel.innerHTML = App.validation.render(App.validation.read(data));
+      } catch {
+        if (select.value === versionId) panel.textContent = '无法读取该版本的校验报告，请重新选择版本。';
+      }
     },
 
     // --- Adjustments ---
@@ -3288,7 +3402,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const roles = {viewer: '查看', operator: '操作', exporter: '导出', admin: '管理员'};
   const {name, role} = App.identity;
   document.body.dataset.role = role;
-  notice.textContent = name + ' · ' + roles[role] + '　现行考表只读。草稿未校验，发布、回滚、微调和调剂已暂停。';
+  notice.textContent = name + ' · ' + roles[role] + '　现行考表只读，发布、回滚、微调和调剂已暂停。';
   App.init();
   App.ui.initDashboardCollapse();
 });
