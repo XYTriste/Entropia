@@ -33,6 +33,18 @@ COPY requirements.txt .
 RUN pip install --upgrade pip && \
     pip install -r requirements.txt
 
+# 独立测试镜像。无需启动数据库、挂载 .env 或在运行时镜像安装测试工具。
+FROM builder AS test
+WORKDIR /app
+COPY requirements-dev.txt ./
+RUN pip install -r requirements-dev.txt && pip check
+COPY app/ ./app/
+COPY scripts/ ./scripts/
+COPY migrations/ ./migrations/
+COPY tests/ ./tests/
+COPY alembic.ini pytest.ini ./
+CMD ["python", "-m", "pytest", "-q"]
+
 # --------------------------------------------
 # 阶段二：runtime - 最小化运行镜像
 # --------------------------------------------

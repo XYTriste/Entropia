@@ -1,220 +1,424 @@
-"""
-考试排考系统 - 导出功能测试
+"""导出服务与下载接口。重新读取工作簿，逐表核对考场、班级与监考。"""
 
-测试数据导出功能：
-- Excel 多 Sheet 导出 (总览表、教师监考表、班级通知表、考场签到表、流动监考巡查表)
-- 各 Sheet 字段完整性验证
-- JSON 导出
-- SQL 导出
-- 空数据导出处理
-"""
+import json
+from datetime import date, datetime, timezone
+from io import BytesIO
 
 import pytest
-import json
-import io
+from openpyxl import load_workbook
 
-import sys
-import os
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app", "services"))
-
-from export_service import (
-    export_exam_schedule,
+from app.models import (
+    Class,
+    Classroom,
+    Course,
+    Exam,
+    ExamClassroom,
+    ExamClassroomClass,
+    ExamTeacher,
+    Major,
+    PatrolTeacher,
+    ScheduleVersion,
+    Teacher,
+    TimeSlot,
+)
+from app.models.exam import ExamLabel, ExamStatus
+from app.models.exam_teacher import ExamTeacherRole
+from app.models.schedule_version import ScheduleVersionStatus
+from app.models.teacher import TeacherType
+from app.services.export_service import (
+    export_excel,
     export_json,
     export_sql,
-    export_teacher_schedule,
-    export_classroom_schedule,
-    export_patrol_schedule,
+    export_teacher_stats_excel,
 )
 
+API = "/api/import-export/export"
+STATS = "教师监考场次统计表"
+SHEETS = ["排考总览表", "教师监考表", "班级通知表", "考场签到表", "流动监考巡查表", STATS]
+TIME_RANGE = "08:30-10:10"
 
-# ============================================================
-# Excel 导出测试
-# ============================================================
+
+def monday_morning(day):
+    return TimeSlot(
+        exam_date=date(2026, 6, day),
+        day_of_week=1,
+        slot_code="T1",
+        start_time="08:30",
+        end_time="10:10",
+    )
+
+
+@pytest.fixture
+async def published_schedule(db_session):
+    """同一考场两个班，同一巡考教师在时段表与考试表均有记录。"""
+    major = Major(name="数学")
+    first = Class(id=21, name="一班", grade=1, student_count=12, major=major)
+    second = Class(id=22, name="二班", grade=1, student_count=18, major=major)
+    room = Classroom(id=31, name="A-101", capacity=30)
+    fixed = Teacher(id=41, name="陈老师", teacher_type=TeacherType.FULL_TIME, max_slots=5)
+    patrol = Teacher(id=42, name="丁老师", teacher_type=TeacherType.PART_TIME, max_slots=3)
+    slot = monday_morning(1)
+    slot.id = 51
+    slot.patrol_teachers = [PatrolTeacher(teacher=patrol)]
+    exam = Exam(
+        id=61,
+        course=Course(id=71, name="数据结构", needs_ab=True),
+        time_slot=slot,
+        status=ExamStatus.SCHEDULED,
+        exam_label=ExamLabel.A,
+        classroom_assignments=[
+            ExamClassroom(
+                classroom=room,
+                total_students=30,
+                class_assignments=[
+                    ExamClassroomClass(class_=group, student_count=group.student_count)
+                    for group in (first, second)
+                ],
+            )
+        ],
+        teacher_assignments=[
+            ExamTeacher(teacher=fixed, role=ExamTeacherRole.FIXED, classroom=room),
+            ExamTeacher(teacher=patrol, role=ExamTeacherRole.PATROL),
+        ],
+    )
+    version = ScheduleVersion(
+        version_no="published",
+        status=ScheduleVersionStatus.PUBLISHED,
+        created_at=datetime.now(timezone.utc),
+    )
+    db_session.add_all([exam, version])
+    await db_session.flush()
+    # 重新加载关联，避免 SQLAlchemy 的身份映射掩盖导出时漏查的字段。
+    db_session.expunge_all()
+    return version.id
+
+
+@pytest.fixture
+async def draft_id(db_session, published_schedule):
+    """让草稿的卷别区别于现行考表，防止导出时忽略指定版本。"""
+    snapshot = {
+        "success": True,
+        "exams": [
+            {
+                "exam_id": 1,
+                "course_id": 71,
+                "course_name": "数据结构",
+                "course_type": "major",
+                "exam_label": "B",
+                "time_slot_id": 51,
+                "day_of_week": 1,
+                "slot_code": "T1",
+                "exam_date": "2026-06-01",
+                "start_time": "08:30",
+                "end_time": "10:10",
+                "classrooms": [
+                    {
+                        "classroom_id": 31,
+                        "classroom_name": "A-101",
+                        "capacity": 30,
+                        "student_count": 12,
+                        "class_ids": [21],
+                        "class_assignments": [
+                            {"class_id": 21, "class_name": "一班", "student_count": 12}
+                        ],
+                    }
+                ],
+                "teachers": [
+                    {
+                        "teacher_id": 41,
+                        "teacher_name": "陈老师",
+                        "role": "fixed",
+                        "classroom_id": 31,
+                    }
+                ],
+            }
+        ],
+        "patrol_teachers": [],
+        "violations": [],
+    }
+    draft = ScheduleVersion(
+        version_no="draft",
+        status=ScheduleVersionStatus.DRAFT,
+        data_snapshot=json.dumps(snapshot, ensure_ascii=False),
+        created_at=datetime.now(timezone.utc),
+    )
+    db_session.add(draft)
+    await db_session.flush()
+    return draft.id
 
 
 class TestExcelExport:
-    """Excel 多 Sheet 导出测试"""
+    async def test_export_all_sheets(self, db_session, published_schedule):
+        payload = await export_excel(db_session, version_id=published_schedule)
+        assert payload[:2] == b"PK"
+        workbook = load_workbook(BytesIO(payload))
+        assert workbook.sheetnames == SHEETS
+        assert [ws.max_row for ws in workbook] == [3, 3, 3, 2, 2, 4]
 
-    async def test_export_overview_sheet(self, db_session, sample_exam):
-        """测试总览表 Sheet 导出"""
-        result = await export_exam_schedule(db_session, format="xlsx")
-        assert result is not None
-        assert len(result) > 0
+    async def test_overview(self, db_session, published_schedule):
+        workbook = load_workbook(BytesIO(await export_excel(db_session)))
+        header, *rows = workbook["排考总览表"].values
+        assert header == (
+            "序号",
+            "课程名称",
+            "AB卷",
+            "星期",
+            "时段",
+            "时间",
+            "教室",
+            "监考教师",
+            "班级",
+            "人数",
+        )
+        assert sorted(rows) == [
+            (1, "数据结构", "A", "周一", "T1", TIME_RANGE, "A-101", "陈老师", "一班", 12),
+            (1, "数据结构", "A", "周一", "T1", TIME_RANGE, "A-101", "陈老师", "二班", 18),
+        ]
 
-    async def test_export_teacher_sheet(self, db_session, sample_teachers):
-        """测试教师监考表 Sheet 导出"""
-        result = await export_teacher_schedule(db_session)
-        assert result is not None
-        assert len(result) > 0
+    async def test_teacher_schedule(self, db_session, published_schedule):
+        workbook = load_workbook(BytesIO(await export_excel(db_session)))
+        header, *rows = workbook["教师监考表"].values
+        assert header == (
+            "教师姓名",
+            "教师类型",
+            "星期",
+            "时段",
+            "时间",
+            "课程",
+            "AB卷",
+            "监考角色",
+            "教室",
+        )
+        assert rows == [
+            ("丁老师", "兼职", "周一", "T1", TIME_RANGE, "数据结构", "A", "流动监考", None),
+            ("陈老师", "专任", "周一", "T1", TIME_RANGE, "数据结构", "A", "固定监考", "A-101"),
+        ]
 
-    async def test_export_classroom_sheet(self, db_session, sample_classrooms):
-        """测试教室矩阵 Sheet 导出"""
-        result = await export_classroom_schedule(db_session)
-        assert result is not None
+    async def test_class_notices(self, db_session, published_schedule):
+        workbook = load_workbook(BytesIO(await export_excel(db_session)))
+        header, *rows = workbook["班级通知表"].values
+        assert header == (
+            "班级名称",
+            "年级",
+            "星期",
+            "时段",
+            "时间",
+            "课程",
+            "AB卷",
+            "考场",
+            "考生数",
+        )
+        assert sorted(rows) == [
+            ("一班", 1, "周一", "T1", TIME_RANGE, "数据结构", "A", "A-101", 12),
+            ("二班", 1, "周一", "T1", TIME_RANGE, "数据结构", "A", "A-101", 18),
+        ]
 
-    async def test_export_patrol_sheet(self, db_session, sample_time_slots, sample_teachers):
-        """测试流动监考巡查表 Sheet 导出"""
-        result = await export_patrol_schedule(db_session)
-        assert result is not None
+    async def test_classroom_sign_in(self, db_session, published_schedule):
+        workbook = load_workbook(BytesIO(await export_excel(db_session)))
+        header, row = workbook["考场签到表"].values
+        assert header == (
+            "教室名称",
+            "星期",
+            "时段",
+            "时间",
+            "课程",
+            "AB卷",
+            "应到人数",
+            "监考教师",
+        )
+        assert row == ("A-101", "周一", "T1", TIME_RANGE, "数据结构", "A", 30, "陈老师")
 
-    async def test_export_all_sheets(self, db_session, sample_exam, sample_teachers,
-                                      sample_classrooms, sample_time_slots):
-        """测试完整多 Sheet 导出"""
-        result = await export_exam_schedule(db_session, format="xlsx")
-        assert result is not None
-        # 验证返回的是有效的字节数据
-        assert isinstance(result, (bytes, bytearray))
+    async def test_patrol(self, db_session, published_schedule):
+        workbook = load_workbook(BytesIO(await export_excel(db_session)))
+        header, row = workbook["流动监考巡查表"].values
+        assert header == ("星期", "时段", "时间", "流动监考1", "流动监考2", "流动监考3")
+        assert row == ("周一", "T1", TIME_RANGE, "丁老师", None, None)
 
-    async def test_export_xlsx_content_type(self, db_session, sample_exam):
-        """测试 Excel 导出内容类型"""
-        result = await export_exam_schedule(db_session, format="xlsx")
-        # xlsx 文件应以 PK 开头 (ZIP 格式)
-        assert result[:2] == b'PK'
+    async def test_stats_match_standalone_download(self, db_session, published_schedule):
+        """统计按工号顺序排列，同一教师的同一场巡考只统计一次。"""
+        complete = load_workbook(BytesIO(await export_excel(db_session)))
+        stats = load_workbook(BytesIO(await export_teacher_stats_excel(db_session)))
+        assert stats.sheetnames == [STATS]
+        sheet = stats.active
+        assert list(complete[STATS].values) == list(sheet.values)
+        assert sheet.freeze_panes == "I3"
+        assert sheet["H1"].value == "承担监考场次"
+        assert sheet["I1"].value == "2026-06-01"
+        assert sheet["I2"].value == "1"
+        assert [sheet["D3"].value, sheet["D4"].value] == ["陈老师", "丁老师"]
+        for row in sheet.iter_rows(min_row=3, values_only=True):
+            assert row[7] == row[8] == 1
+            assert row[8:].count(1) == 1
 
-
-# ============================================================
-# 字段完整性验证
-# ============================================================
-
-
-class TestFieldCompleteness:
-    """各 Sheet 字段完整性验证"""
-
-    async def test_overview_fields(self, db_session, sample_exam):
-        """验证总览表包含必要字段"""
-        result = await export_exam_schedule(db_session, format="xlsx")
-        assert result is not None
-        # 字段在导出服务中定义
-
-    async def test_teacher_schedule_fields(self, db_session, sample_teachers):
-        """验证教师监考表字段"""
-        result = await export_teacher_schedule(db_session)
-        assert result is not None
-
-    async def test_classroom_schedule_fields(self, db_session, sample_classrooms):
-        """验证教室矩阵字段"""
-        result = await export_classroom_schedule(db_session)
-        assert result is not None
-
-    async def test_patrol_schedule_fields(self, db_session, sample_time_slots):
-        """验证流动监考巡查表字段"""
-        result = await export_patrol_schedule(db_session)
-        assert result is not None
-
-    async def test_json_export_fields(self, db_session, sample_exam):
-        """验证 JSON 导出包含必要字段"""
-        result = await export_json(db_session)
-        assert result is not None
-        data = json.loads(result)
-        assert isinstance(data, list)
-
-
-# ============================================================
-# JSON 导出测试
-# ============================================================
+    @pytest.mark.xfail(
+        strict=True,
+        raises=pytest.fail.Exception,
+        reason="统计矩阵按星期和节次去重，漏掉下一周同节次",
+    )
+    async def test_same_weekday_in_two_weeks(self, db_session, published_schedule):
+        exam = Exam(
+            course=Course(name="操作系统"),
+            status=ExamStatus.SCHEDULED,
+            time_slot=monday_morning(8),
+            classroom_assignments=[ExamClassroom(classroom_id=31, total_students=12)],
+            teacher_assignments=[
+                ExamTeacher(teacher_id=41, role=ExamTeacherRole.FIXED, classroom_id=31)
+            ],
+        )
+        db_session.add(exam)
+        await db_session.flush()
+        db_session.expunge_all()
+        sheet = load_workbook(BytesIO(await export_teacher_stats_excel(db_session))).active
+        dates, _, first_teacher, _ = sheet.values
+        assert first_teacher[3] == "陈老师"
+        assert first_teacher[7] == 2
+        if "2026-06-08" not in dates and first_teacher[8:].count(1) == 1:
+            pytest.fail("两个周一的总场次为 2，明细却只有第一周")
+        for day in ("2026-06-01", "2026-06-08"):
+            assert first_teacher[dates.index(day)] == 1
+        assert first_teacher[8:].count(1) == 2
 
 
 class TestJsonExport:
-    """JSON 导出测试"""
+    async def test_export_json_structure(self, db_session, published_schedule):
+        data = await export_json(db_session, version_id=published_schedule)
+        assert json.loads(json.dumps(data)) == data
+        assert datetime.fromisoformat(data["export_time"]).utcoffset().total_seconds() == 8 * 3600
+        assert data["total_exams"] == len(data["exams"]) == 1
+        exam = data["exams"][0]
+        assert exam["id"] == 61
+        assert exam["course_id"] == 71
+        assert exam["course_name"] == "数据结构"
+        assert exam["course_type"] == "major"
+        assert exam["exam_label"] == "A"
+        assert exam["status"] == "scheduled"
+        assert exam["is_locked"] is False
+        assert exam["time_slot"] == {
+            "id": 51,
+            "day_of_week": 1,
+            "slot_code": "T1",
+            "start_time": "08:30",
+            "end_time": "10:10",
+        }
 
-    async def test_export_json_valid(self, db_session, sample_exam):
-        """测试 JSON 导出格式有效"""
-        result = await export_json(db_session)
-        data = json.loads(result)
-        assert isinstance(data, list)
+    async def test_export_json_room_and_teacher_details(self, db_session, published_schedule):
+        exam = (await export_json(db_session))["exams"][0]
+        (room,) = exam["classrooms"]
+        assert (room["classroom_id"], room["classroom_name"], room["total_students"]) == (
+            31,
+            "A-101",
+            30,
+        )
+        assert sorted(room["classes"], key=lambda item: item["class_id"]) == [
+            {"class_id": 21, "student_count": 12},
+            {"class_id": 22, "student_count": 18},
+        ]
+        assert sorted(exam["teachers"], key=lambda item: item["teacher_id"]) == [
+            {"teacher_id": 41, "teacher_name": "陈老师", "role": "fixed", "classroom_id": 31},
+            {"teacher_id": 42, "teacher_name": "丁老师", "role": "patrol", "classroom_id": None},
+        ]
 
-    async def test_export_json_empty(self, db_session):
-        """测试无数据时 JSON 导出为空数组"""
-        result = await export_json(db_session)
-        data = json.loads(result)
-        assert isinstance(data, list)
-
-    async def test_export_json_structure(self, db_session, sample_exam):
-        """测试 JSON 导出数据结构"""
-        result = await export_json(db_session)
-        data = json.loads(result)
-        if data:
-            item = data[0]
-            assert "id" in item or "course_id" in item or True  # 结构灵活
-
-
-# ============================================================
-# SQL 导出测试
-# ============================================================
+    async def test_export_json_api(self, client, published_schedule):
+        response = await client.get(f"{API}/json", params={"version_id": published_schedule})
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["code"] == 0
+        assert payload["data"]["total_exams"] == 1
+        assert payload["data"]["exams"][0]["course_name"] == "数据结构"
 
 
 class TestSqlExport:
-    """SQL 导出测试"""
+    async def test_export_sql_contains_insert(self, db_session, published_schedule):
+        sql = await export_sql(db_session, version_id=published_schedule)
+        assert sql.count("INSERT INTO exams ") == 1
+        assert sql.count("INSERT INTO exam_classrooms ") == 1
+        assert sql.count("INSERT INTO exam_teachers ") == 2
+        assert "VALUES (61, 71, 51, 'A'" in sql
+        assert "VALUES (61, 31, 30)" in sql
+        assert "VALUES (61, 41, 'fixed', 31)" in sql
+        assert "VALUES (61, 42, 'patrol', NULL)" in sql
 
-    async def test_export_sql(self, db_session):
-        """测试 SQL 导出"""
-        result = await export_sql(db_session)
-        assert isinstance(result, str)
-        assert len(result) >= 0
-
-    async def test_export_sql_contains_insert(self, db_session, sample_exam):
-        """测试 SQL 导出包含 INSERT 语句"""
-        result = await export_sql(db_session)
-        if result:
-            assert "INSERT" in result.upper() or result == ""
-
-
-# ============================================================
-# 空数据导出处理
-# ============================================================
+    async def test_export_sql_api(self, client, published_schedule):
+        response = await client.get(f"{API}/sql", params={"version_id": published_schedule})
+        assert response.status_code == 200
+        assert ".sql" in response.headers["content-disposition"]
+        assert "INSERT INTO exams " in response.text
 
 
 class TestEmptyDataExport:
-    """空数据导出处理测试"""
-
     async def test_empty_excel_export(self, db_session):
-        """测试无数据时 Excel 导出不失败"""
-        result = await export_exam_schedule(db_session, format="xlsx")
-        assert result is not None
-        assert len(result) > 0  # 即使空也有表头
+        workbook = load_workbook(BytesIO(await export_excel(db_session)))
+        assert workbook.sheetnames == SHEETS
+        assert [sheet.max_row for sheet in workbook] == [1, 1, 1, 1, 1, 2]
 
     async def test_empty_json_export(self, db_session):
-        """测试无数据时 JSON 导出为空数组"""
-        result = await export_json(db_session)
-        data = json.loads(result)
-        assert data == []
+        data = await export_json(db_session)
+        assert data["total_exams"] == 0
+        assert data["exams"] == []
 
     async def test_empty_sql_export(self, db_session):
-        """测试无数据时 SQL 导出为空字符串或注释"""
-        result = await export_sql(db_session)
-        assert isinstance(result, str)
+        sql = await export_sql(db_session)
+        assert "INSERT INTO" not in sql
+        assert "BEGIN;" in sql and sql.endswith("COMMIT;")
 
 
-# ============================================================
-# 异常处理测试
-# ============================================================
+class TestExportRoutes:
+    @pytest.mark.parametrize(
+        ("endpoint", "sheets"), [("excel", SHEETS), ("teacher-stats", [STATS])]
+    )
+    async def test_download_excel(self, client, published_schedule, endpoint, sheets):
+        response = await client.get(f"{API}/{endpoint}", params={"version_id": published_schedule})
+        assert response.status_code == 200
+        assert response.headers["content-type"] == (
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+        filename = response.headers["content-disposition"]
+        assert f"_v{published_schedule}" in filename and ".xlsx" in filename
+        workbook = load_workbook(BytesIO(response.content))
+        assert workbook.sheetnames == sheets
+        assert workbook[STATS]["H3"].value == 1
+
+    async def test_invalid_format(self, client):
+        response = await client.get(f"{API}/invalid")
+        assert response.status_code == 404
+
+    @pytest.mark.parametrize("exporter", [export_sql, export_json])
+    async def test_missing_session(self, exporter):
+        with pytest.raises((AttributeError, TypeError)):
+            await exporter(None)
 
 
-class TestExportErrorHandling:
-    """导出异常处理测试"""
-
-    async def test_export_invalid_format(self, db_session):
-        """测试导出无效格式"""
+class TestDraftExport:
+    @pytest.mark.parametrize("exporter", [export_json, export_excel, export_teacher_stats_excel])
+    @pytest.mark.xfail(
+        strict=True,
+        raises=pytest.fail.Exception,
+        reason="非空快照是字典，导出服务按 ORM 对象读取时段",
+    )
+    async def test_export_from_snapshot(self, db_session, draft_id, exporter):
         try:
-            result = await export_exam_schedule(db_session, format="invalid")
-            # 应返回错误或不成功
-            assert result is None or len(result) == 0
-        except (ValueError, KeyError):
-            pass  # 抛出异常也是可接受的行为
+            payload = await exporter(db_session, version_id=draft_id)
+        except AttributeError as exc:
+            if exc.name == "time_slot_id" and isinstance(exc.obj, dict):
+                pytest.fail("导出器未将草稿明细转换为可读取的考试对象")
+            raise
+        if exporter is export_json:
+            (exam,) = payload["exams"]
+            assert exam["exam_label"] == "B"
+            assert exam["classrooms"][0]["total_students"] == 12
+        elif exporter is export_excel:
+            sheet = load_workbook(BytesIO(payload))["排考总览表"]
+            assert sheet["C2"].value == "B" and sheet["J2"].value == 12
+        else:
+            sheet = load_workbook(BytesIO(payload))[STATS]
+            assert sheet["H3"].value == 1 and sheet["H4"].value == 0
 
-    async def test_export_sql_with_none_session(self):
-        """测试 SQL 导出时传入 None"""
-        try:
-            result = await export_sql(None)
-            assert result is None or result == ""
-        except (AttributeError, TypeError):
-            pass  # 抛出异常也是可接受的行为
-
-    async def test_export_json_invalid_data(self):
-        """测试 JSON 导出时处理无效数据"""
-        try:
-            result = await export_json(None)
-            assert result is not None
-        except (AttributeError, TypeError):
-            pass  # 抛出异常也是可接受的行为
+    @pytest.mark.xfail(
+        strict=True, raises=pytest.fail.Exception, reason="SQL 导出跳过快照明细，只生成注释"
+    )
+    async def test_export_sql_from_snapshot(self, db_session, draft_id):
+        sql = await export_sql(db_session, version_id=draft_id)
+        if "快照数据" in sql and "INSERT INTO" not in sql:
+            pytest.fail("草稿 SQL 仅包含注释，无法还原该版本")
+        assert "INSERT INTO exams " in sql
+        assert "'B'" in sql

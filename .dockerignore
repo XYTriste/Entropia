@@ -61,5 +61,20 @@ logs/
 
 # 其他
 *.sqlite3
+*.sqlite
 *.db
+*.dump
+*.backup
 node_modules/
+app_react/
+app/static/dist/
+**/__pycache__/
+**/*.bak
+*.txt
+!requirements.txt
+!requirements-dev.txt
+report/
+.workbuddy/
+NVIDIA Corporation/
+design-mockup/
+output_results/

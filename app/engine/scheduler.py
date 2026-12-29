@@ -127,15 +127,15 @@ class SchedulingEngine:
         self.ab_major_tolerance: float = ab_major_tolerance
         self._patrol_slot_pairs_used: set[tuple[int, int]] = set()
         self._teacher_last_picked: dict[int, int] = {}
+        self._time_slot_map: dict[int, Any] = {}
+        self.force_one_teacher_per_room: bool = False
+        self._exam_count: int = 0
 
     def _split_ab(self, classes: list) -> tuple[list, list]:
         """根据配置选择AB卷班级分配策略"""
         if self.ab_major_preference:
             return split_ab_classes_major_preferred(classes, self.ab_major_tolerance)
         return split_ab_classes(classes)
-        self._time_slot_map: dict[int, Any] = {}
-        self.force_one_teacher_per_room: bool = False
-        self._exam_count: int = 0
 
     # --------------------------------------------------------
     # 主入口：运行排考

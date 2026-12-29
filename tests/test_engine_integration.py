@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import unittest
 
-from .models import (
+from app.engine.models import (
     Class,
     Classroom,
     Course,
@@ -15,7 +15,7 @@ from .models import (
     Teacher,
     TimeSlot,
 )
-from .scheduler import SchedulingEngine
+from app.engine.scheduler import SchedulingEngine
 
 
 class TestIntegration(unittest.TestCase):

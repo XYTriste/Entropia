@@ -8,7 +8,6 @@ DeepSeek AI 服务 - 支持 Function Calling
   3. 非流式获取最终回复,模拟流式输出返回前端
 """
 
-import os
 import json
 import re
 import traceback
@@ -16,14 +15,13 @@ import asyncio
 from typing import AsyncGenerator, Optional
 
 import httpx
-from dotenv import load_dotenv
 
-load_dotenv()
+from app.config import get_ai_settings
 
 # DeepSeek API 配置
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+DEEPSEEK_API_KEY = get_ai_settings().DEEPSEEK_API_KEY
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
-DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
+DEEPSEEK_MODEL = get_ai_settings().DEEPSEEK_MODEL
 
 
 # ============================================================

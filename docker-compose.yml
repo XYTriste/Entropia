@@ -3,7 +3,10 @@
 # 服务链：PostgreSQL -> FastAPI API -> Nginx
 # =============================================
 
-version: "3.8"
+x-database: &database
+  POSTGRES_USER: ${POSTGRES_USER:-scheduler}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+  POSTGRES_DB: ${POSTGRES_DB:-exam_scheduler}
 
 services:
   # --------------------------------------------
@@ -13,24 +16,18 @@ services:
     image: postgres:15-alpine
     container_name: exam-scheduler-db
     restart: unless-stopped
-    env_file:
-      - .env
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-scheduler}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB:-exam_scheduler}
+      <<: *database
       # 中文排序支持
       LC_COLLATE: zh_CN.UTF-8
       LC_CTYPE: zh_CN.UTF-8
     volumes:
       # 数据持久化卷
       - postgres_data:/var/lib/postgresql/data
-      # 初始化SQL脚本（首次启动时执行）
-      - ./scripts/init_sql:/docker-entrypoint-initdb.d:ro
     ports:
       - "5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U scheduler -d exam_scheduler"]
+      test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
       interval: 5s
       timeout: 5s
       retries: 5
@@ -54,16 +51,10 @@ services:
     env_file:
       - .env
     environment:
-      # 数据库连接（通过环境变量读取，参考 .env.example 配置）
-      # 注意：容器内使用 db 作为主机名，而非 localhost
-      SCHEDULER_DATABASE_URL: postgresql+asyncpg://scheduler:scheduler@db:5432/exam_scheduler
-      # 数据库连接（同步驱动，用于alembic迁移）
-      SCHEDULER_DATABASE_SYNC_URL: postgresql://scheduler:scheduler@db:5432/exam_scheduler
-      # 应用配置
+      <<: *database
+      SCHEDULER_DATABASE_HOST: db
+      SCHEDULER_DATABASE_PORT: "5432"
       SCHEDULER_DEBUG: "false"
-      SCHEDULER_SECRET_KEY: ${SCHEDULER_SECRET_KEY:-change-me-in-production}
-      # 排考引擎配置
-      SCHEDULER_MAX_SOLVE_TIME: "300"
       # 禁用 .pyc 字节码缓存，避免加载旧代码
       PYTHONDONTWRITEBYTECODE: "1"
     ports:

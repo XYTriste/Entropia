@@ -530,7 +530,6 @@ async def validate_all_data(db: AsyncSession) -> dict[str, Any]:
 
     # 6. 检查时段表是否已初始化
     result = await db.execute(select(TimeSlot))
-    from app.models.time_slot import TimeSlot
     time_slots = result.scalars().all()
     if not time_slots:
         warnings.append("时段表为空，系统将自动初始化默认时段")
@@ -757,7 +756,7 @@ TEMPLATE_CONFIG = {
         "sheet_name": "班级导入模板",
         "columns": [
             {"key": "name", "required": True, "desc": "班级名称，如 计算机科学与技术大一1班", "example": "计算机科学与技术大一1班"},
-            {"key": "major_name", "required": True, "desc": "所属专业名称（与专业Sheet中的name对应）", "example": "计算机科学"},
+            {"key": "major_name", "required": True, "desc": "所属专业名称（与专业Sheet中的name对应）", "example": "计算机科学与技术"},
             {"key": "grade", "required": True, "desc": "年级: 1=大一, 2=大二, 3=大三, 4=大四", "example": 1},
             {"key": "student_count", "required": False, "desc": "学生人数，整数，默认0", "example": 30},
         ],

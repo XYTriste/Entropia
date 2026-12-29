@@ -436,17 +436,6 @@ async def import_excel_all_endpoint(
     return {"code": 0, "message": result["overall_summary"], "data": result}
 
 
-@router.get("/templates/all-in-one")
-async def download_all_in_one_template():
-    """下载全量数据导入模板（多Sheet）"""
-    excel_bytes = generate_all_in_one_template()
-    return StreamingResponse(
-        io.BytesIO(excel_bytes),
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": "attachment; filename=all_in_one_template.xlsx"},
-    )
-
-
 # ============================================================
 # 一键清除基础数据
 # ============================================================

@@ -30,7 +30,7 @@
 | 配置管理 | Pydantic Settings | 2.2.1 |
 | 测试框架 | pytest + pytest-asyncio + httpx | — |
 | 测试数据 | factory-boy | 3.3.0 |
-| 前端 | HTML5 + Tailwind CSS + Vanilla JS | 无构建步骤 |
+| 前端 | React + Vite 与原生 JS | `app_react` 需构建，`app/static` 直接提供静态文件 |
 | 反向代理 | Nginx | Alpine |
 | 容器化 | Docker + docker-compose | — |
 | Excel 处理 | openpyxl | 3.1.2 |
@@ -140,16 +140,16 @@ exam-scheduler/
 
 ## 五、环境变量
 
-所有环境变量均以 `SCHEDULER_` 为前缀，通过 `.env` 文件加载。
+应用与迁移脚本共用 `app/db_url.py`。进程显式指定主机或 URL 时使用进程配置，其余情况读取项目 `.env`。
 
 **关键变量：**
 
 | 变量名 | 说明 |
 |--------|------|
+| `SCHEDULER_DATABASE_HOST`、`SCHEDULER_DATABASE_PORT` | 配合 `POSTGRES_USER`、`POSTGRES_PASSWORD`、`POSTGRES_DB` 使用。有主机时优先于 URL |
 | `SCHEDULER_DATABASE_URL` | 异步 PostgreSQL 连接（`postgresql+asyncpg://`） |
 | `SCHEDULER_DATABASE_SYNC_URL` | 同步 PostgreSQL 连接（`postgresql://`），用于 Alembic 和脚本 |
 | `SCHEDULER_SECRET_KEY` | JWT 签名密钥（生产环境必须修改） |
-| `SCHEDULER_MAX_SOLVE_TIME` | 排考引擎最大求解时间（秒，默认 300） |
 | `SCHEDULER_DEBUG` | 调试模式（生产环境必须设为 `false`） |
 
 **注意**：`docker-compose.yml` 内部使用服务名 `db` 作为主机名，而非 `localhost`。`.env.example` 中同时提供了宿主机和容器内两种配置示例。
@@ -161,14 +161,15 @@ exam-scheduler/
 ### 6.1 Docker 方式（推荐）
 
 ```bash
-# 复制环境变量
-cp .env.example .env
+# 仅首次配置时复制环境变量
+test -f .env || cp .env.example .env
 # 按需编辑 .env，尤其是数据库密码和 SECRET_KEY
 
 # 启动全部服务
 docker-compose up -d
 
-# 初始化数据库（创建表 + 20 个标准时段）
+# 新库检查和初始化。已有数据库请先核对 docs/migrations.md 并在恢复副本演练。
+docker-compose exec api python scripts/init_db.py --check
 docker-compose exec api python scripts/init_db.py
 
 # 生成测试数据（可选）
@@ -186,11 +187,11 @@ python -m venv .venv
 .venv\Scripts\activate          # Windows
 # source .venv/bin/activate     # Linux/Mac
 
-pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
 
 # 创建 PostgreSQL 数据库和用户
 # 配置 .env
-alembic upgrade head
+python scripts/init_db.py --check
 python scripts/init_db.py
 
 # 开发模式（热重载）
@@ -219,8 +220,8 @@ make clean       # 停止并清理容器和卷
 - **ORM**：SQLAlchemy 2.0，采用 `declarative_base()` 定义模型。
 - **异步引擎**：`create_async_engine` + `AsyncSession`，用于 FastAPI 请求处理。
 - **同步引擎**：`create_engine` + `NullPool`，用于 Alembic 迁移和后台脚本。
-- **迁移工具**：Alembic，`migrations/env.py` 从 `app.config.get_settings()` 读取 `DATABASE_SYNC_URL`。
-- **初始化脚本**：`scripts/init_db.py` 在应用模型不可用时回退到原始 SQL。
+- **迁移工具**：Alembic，`migrations/env.py` 使用 `app.db_url.database_url()` 解析同步连接。
+- **初始化脚本**：`scripts/init_db.py` 执行 Alembic 升级并补齐缺失模板。无版本旧库需按 [迁移指南](docs/migrations.md) 显式接管。
 
 **核心表清单：**
 
@@ -293,7 +294,7 @@ make clean       # 停止并清理容器和卷
 
 ```bash
 # Docker 环境
-docker-compose exec api pytest tests/ -v
+make test
 
 # 本地环境
 pytest tests/ -v
@@ -301,10 +302,14 @@ pytest tests/ --cov=app --cov-report=term-missing
 pytest tests/ --cov=app --cov-report=html   # 报告在 htmlcov/index.html
 ```
 
+默认测试不需要部署数据库。设置 `SCHEDULER_TEST_POSTGRES_URL` 仅用于单独的 PostgreSQL 测试库。已知缺陷采用严格 `xfail` 标记，使用 `python -m pytest --runxfail` 复现。
+
 ### 9.3 测试模块
 
 | 文件 | 说明 |
 |------|------|
+| `test_database_config.py`、`test_migrations.py` | 配置隔离、空库与旧库升级 |
+| `test_scheduler_constraints.py`、`test_engine_integration.py` | 排考业务约束与集成 |
 | `test_scheduler.py` | 排考引擎单元测试与集成测试 |
 | `test_api.py` | API 端点集成测试 |
 | `test_import.py` | Excel/CSV 导入功能测试 |
@@ -372,7 +377,7 @@ Makefile 中已封装：`make lint` 和 `make format`。
 2. **前端中文乱码**：部分接口返回中文偶尔出现乱码（控制台正常），可能与编码配置有关。
 3. **排考同步执行**：当前排考引擎在请求线程中同步运行，大数量级时应改为后台 Celery 任务（P3 待优化）。
 4. **排考结果必须先应用**：自动排考生成的是 `schedule_versions` 草稿，必须调用 **"应用此排考结果"**（`/api/scheduler/apply/{id}`）才会将数据写入 `exams` / `exam_classrooms` / `exam_teachers` / `patrol_teachers` 表。否则排考结果页面和导出 Excel 将为空。
-5. **时段数据是前置条件**：`time_slots` 表必须有 20 条模板数据（`exam_date IS NULL`，周一到周五每天 4 场）。排考前需根据起始日期生成具体考试时段（调用 `POST /api/time-slots/generate`）。如果模板被误删，可通过前端 "导入导出" 页面重置，或调用 `POST /api/import-export/init-time-slots`。
+5. **时段数据是前置条件**：`time_slots` 表必须有 20 条模板数据（`exam_date IS NULL`，周一到周五每天 4 场）。排考前需根据起始日期生成具体考试时段（调用 `POST /api/time-slots/generate`）。模板缺失时按迁移指南核对备份并用初始化脚本补齐，避免页面重置删除已有时段。
 6. **CONTEXT.md 与 PROGRESS.md**：这两个文件是前一轮会话留下的上下文备忘录，记录了特定 bug 的修复过程和数据库实际数据。修改排考引擎前应优先阅读 `CONTEXT.md`。
 
 ---

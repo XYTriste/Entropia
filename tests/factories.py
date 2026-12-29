@@ -4,37 +4,33 @@
 提供各模型的数据工厂，用于快速生成测试数据。
 """
 
+from datetime import datetime, timezone
+
 import factory
-from factory import Faker, Sequence, Iterator
-
-import sys
-import os
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from factory import Iterator, Sequence
 
 from app.models import (
-    Teacher,
-    Major,
+    AuditLog,
     Class,
-    Student,
     Classroom,
     Course,
     CourseClass,
-    TimeSlot,
     Exam,
     ExamClassroom,
     ExamClassroomClass,
     ExamTeacher,
-    PatrolTeacher,
-    AuditLog,
+    Major,
     ScheduleVersion,
+    Student,
+    Teacher,
+    TimeSlot,
 )
-from app.models.teacher import TeacherType
 from app.models.classroom import ClassroomType
 from app.models.course import CourseType
-from app.models.exam import ExamStatus, ExamLabel
-from app.models.schedule_version import ScheduleVersionStatus
+from app.models.exam import ExamStatus
 from app.models.exam_teacher import ExamTeacherRole
+from app.models.schedule_version import ScheduleVersionStatus
+from app.models.teacher import TeacherType
 
 
 class TeacherFactory(factory.Factory):
@@ -81,7 +77,7 @@ class ClassFactory(factory.Factory):
 
     name = Sequence(lambda n: f"班级{n+1:02d}")
     major_id = 1
-    grade = Iterator([2023, 2024])
+    grade = Iterator([1, 2])
     student_count = Iterator(range(25, 55))
 
 
@@ -114,11 +110,11 @@ class TimeSlotFactory(factory.Factory):
     class Meta:
         model = TimeSlot
 
-    day_of_week = Iterator([1, 2, 3, 4, 5])
-    slot_code = Iterator(["T1", "T2", "T3", "T4"])
-    start_time = "08:30"
-    end_time = "10:10"
-    is_continuous = True
+    day_of_week = Sequence(lambda n: n // 4 % 5 + 1)
+    slot_code = Sequence(lambda n: f"T{n % 4 + 1}")
+    start_time = Iterator(["08:30", "10:20", "14:00", "15:50"])
+    end_time = Iterator(["10:10", "12:00", "15:40", "17:30"])
+    is_continuous = factory.LazyAttribute(lambda slot: slot.slot_code in {"T1", "T3"})
 
 
 class CourseClassFactory(factory.Factory):
@@ -129,7 +125,7 @@ class CourseClassFactory(factory.Factory):
 
     course_id = 1
     class_id = 1
-    grade = 2023
+    grade = 1
 
 
 class ExamFactory(factory.Factory):
@@ -187,6 +183,7 @@ class AuditLogFactory(factory.Factory):
     entity_id = 1
     reason = "测试操作"
     operator = "system"
+    created_at = factory.LazyFunction(lambda: datetime.now(timezone.utc))
 
 
 class ScheduleVersionFactory(factory.Factory):
@@ -198,3 +195,4 @@ class ScheduleVersionFactory(factory.Factory):
     version_no = Sequence(lambda n: f"20240101-{n+1:03d}")
     status = ScheduleVersionStatus.DRAFT
     description = "测试版本"
+    created_at = factory.LazyFunction(lambda: datetime.now(timezone.utc))

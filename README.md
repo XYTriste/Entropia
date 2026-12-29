@@ -1,5 +1,9 @@
 # 考试排考系统
 
+**开发入口**　[本机开发与测试](docs/操作手册.md) · [数据库升级](docs/migrations.md) · [部署与日常操作](OPERATIONS.md) · [第一阶段验收记录](docs/phase1-baseline.md)
+
+现阶段请在隔离环境验证。发布、回滚、调剂、排考约束和导出仍有已知缺陷，详见[回归测试](#测试)。已有数据先备份并在独立副本上验证恢复。
+
 ## 系统简介
 
 考试排考系统是一个面向高校学院的智能排考管理平台，专为 **1000-2000人规模** 的学院考试场景设计。
@@ -104,53 +108,50 @@
 | 求解器 | Google OR-Tools | 9.7+ |
 | 迁移工具 | Alembic | 1.12+ |
 | Web服务器 | Nginx | Alpine |
-| 容器化 | Docker + docker-compose | - |
-| 前端 | HTML5 + Tailwind CSS + Vanilla JS | - |
+| 容器化 | Docker + docker compose | - |
+| 前端 | React + Vite（app_react），原生 JS（app/static） | 两个入口 |
 
 ## 快速开始（Docker方式）
 
-> **前置条件**：已安装 Docker 和 docker-compose
+需要 Docker 和 Compose v2。以下流程适用于新空库。已有数据库先按[迁移指南](docs/migrations.md)核对版本。
 
 ### 1. 克隆项目
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/XYTriste/Entropia.git exam-scheduler
 cd exam-scheduler
 ```
 
-### 2. 复制环境变量配置
+### 2. 首次配置
 
 ```bash
-cp .env.example .env
-# 按需编辑 .env 文件，生产环境务必修改 SECRET_KEY
+test -f .env || cp .env.example .env
 ```
 
-### 3. 启动所有服务
+编辑 `.env`，填写 `POSTGRES_PASSWORD` 和独立密钥。已有配置请保留。API 容器内使用数据库服务名 `db`，宿主机可设置 `127.0.0.1`。
+
+### 3. 构建后检查空库
 
 ```bash
-docker-compose up -d
+docker compose config --quiet
+docker compose build api
+docker compose up -d db
+docker compose run --rm api python scripts/init_db.py --check
 ```
 
-服务启动过程：
-1. PostgreSQL 数据库容器启动（约5-10秒）
-2. 数据库健康检查通过
-3. FastAPI 应用容器启动
-4. Nginx 反向代理启动
+### 4. 建表、补齐 20 条时段模板并启动服务
 
-### 4. 初始化数据库
+确认是目标空库后执行。若提示无版本号旧库，先查看[接管流程](docs/migrations.md)。
 
 ```bash
-docker-compose exec api python scripts/init_db.py
+docker compose run --rm api python scripts/init_db.py
+docker compose up -d
 ```
 
-此步骤将：
-- 创建所有数据表
-- 插入20个预置考试时段（周一到周五，每天4场）
-
-### 5. 生成测试数据（可选）
+### 5. 生成测试数据（仅限独立演示库）
 
 ```bash
-docker-compose exec api python scripts/generate_test_data.py
+docker compose exec api python scripts/generate_test_data.py
 ```
 
 此步骤将生成：
@@ -169,24 +170,21 @@ docker-compose exec api python scripts/generate_test_data.py
 
 ```bash
 # 查看服务状态
-docker-compose ps
+docker compose ps
 
 # 查看日志
-docker-compose logs -f api
-docker-compose logs -f db
-docker-compose logs -f nginx
+docker compose logs -f api
+docker compose logs -f db
+docker compose logs -f nginx
 
 # 重启服务
-docker-compose restart api
+docker compose restart api
 
 # 停止所有服务
-docker-compose down
-
-# 完全清理（含数据卷）
-docker-compose down -v
+docker compose down
 
 # 重新构建镜像
-docker-compose build --no-cache
+docker compose build --no-cache
 ```
 
 ## 手动安装（非Docker方式）
@@ -211,43 +209,24 @@ source .venv/bin/activate  # Linux/Mac
 #### 2. 安装Python依赖
 
 ```bash
-pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
+python -m pip check
 ```
 
-#### 3. 创建PostgreSQL数据库
+#### 3. 创建并配置专用 PostgreSQL 数据库
+
+由数据库管理员创建空库及有迁移权限的账号。仅首次安装时从 `.env.example` 复制 `.env`，填写实际的数据库主机、端口、用户名、密码和库名。[本机操作步骤](docs/操作手册.md)包含 PowerShell 示例。
+
+#### 4. 检查后初始化
 
 ```bash
-# 连接到PostgreSQL
-psql -U postgres
-
-# 创建数据库和用户
-CREATE USER scheduler WITH PASSWORD 'scheduler';
-CREATE DATABASE exam_scheduler OWNER scheduler;
-GRANT ALL PRIVILEGES ON DATABASE exam_scheduler TO scheduler;
-\q
-```
-
-#### 4. 配置环境变量
-
-```bash
-cp .env.example .env
-# 编辑 .env 文件，根据实际情况修改数据库连接地址
-```
-
-#### 5. 运行数据库迁移
-
-```bash
-alembic upgrade head
-```
-
-#### 6. 初始化考试时段数据
-
-```bash
+python scripts/init_db.py --check
+# 确认是目标空库或已演练升级的已登记库后再运行
 python scripts/init_db.py
+python -m alembic check
 ```
 
-#### 7. 启动服务
+#### 5. 启动服务
 
 ```bash
 # 开发模式（热重载）
@@ -388,37 +367,32 @@ exam-scheduler/
 
 ## 测试
 
-### 运行全部测试
+在仓库根目录使用 Python 3.11 或 3.12 的独立虚拟环境。默认测试使用 SQLite 内存库，无需 `.env`。额外的 PostgreSQL 迁移回归必须显式指定独立测试库，见[迁移指南](docs/migrations.md)。
 
 ```bash
-# Docker环境
-docker-compose exec api pytest tests/ -v
-
-# 本地环境
-pytest tests/ -v
+python -m pip install -r requirements-dev.txt
+python -m pip check
+python -m pytest --collect-only -q
+python -m pytest -q
+python -m pytest tests/test_scheduler_constraints.py --runxfail -q
 ```
 
-### 运行指定模块
+最后一条用于复现已知约束缺陷，修复前会返回失败。全量套件中，标记为 `XFAIL` 的用例仍会执行，仅接受指定的失败。修复后意外通过也会使检查失败，此时应核实修复并移除对应标记。请分别观察排考约束、手动调整、版本恢复、导入和导出用例。
+
+如需通过 Docker 测试，运行 `make test` 或执行下列等价命令。测试镜像与 API 运行镜像分离，运行时不挂载配置也不联网。
 
 ```bash
-pytest tests/test_scheduler.py -v
-pytest tests/test_api.py -v
+docker build --target test -t entropia-tests:local .
+docker run --rm --network none entropia-tests:local
 ```
 
-### 覆盖率报告
+前端在 `app_react` 目录运行 `npm ci --ignore-scripts` 和 `npm run build`。独立运行 `npm run typecheck` 可检查已知的类型问题。构建通过不代表类型检查通过。
+
+[持续集成](.github/workflows/ci.yml)在 Python 3.11 和 3.12 上跑全量套件与 PostgreSQL 15 迁移测试，并使用 Node.js 24 构建 React 前端。升级依赖时编辑 `requirements.in` 和 `requirements-dev.in`，按下面的顺序重新生成两个锁文件并复测。
 
 ```bash
-pytest tests/ --cov=app --cov-report=term-missing
-pytest tests/ --cov=app --cov-report=html
-# 覆盖率报告将在 htmlcov/index.html 生成
-```
-
-### 持续集成测试
-
-```bash
-# 完整CI测试流程（lint + test）
-make lint
-make test
+uv pip compile --universal --python-version 3.11 --no-annotate --no-emit-index-url requirements.in -o requirements.txt
+uv pip compile --universal --python-version 3.11 --no-annotate --no-emit-index-url requirements-dev.in -c requirements.txt -o requirements-dev.txt
 ```
 
 ## 数据导入格式
@@ -526,7 +500,7 @@ make test
 6. 导出结果
    ├── Excel报表
    ├── JSON数据
-   └── SQL备份
+   └── SQL 业务数据导出（仅部分表）
 ```
 
 ## 教师调剂流程
@@ -607,7 +581,7 @@ make test
    - 解决：增加考试时段，或拆分大班级
 
 3. **求解超时**：问题规模过大
-   - 解决：增加 `SCHEDULER_MAX_SOLVE_TIME` 环境变量值
+   - 解决：先记录规模、参数和耗时，复核引擎的求解时间设置
 
 4. **教师不足**：可用教师总数不够
    - 解决：增加兼职教师或放宽教师上限
@@ -623,47 +597,24 @@ make test
 3. **更换教室**：在考试详情中更换分配教室
 4. **撤销操作**：使用Ctrl+Z撤销最近的操作
 
-所有修改都会自动进行冲突检测，如有冲突会给出提示。
+调整后请复核时段、教室、监考和教师场次，部分冲突仍可能漏检。
 
 ### Q: 如何备份排考数据？
 
-**A:** 有多种备份方式：
-
-1. **版本保存**：在排考页面点击"保存版本"，可随时恢复
-2. **导出SQL**：导出完整数据库备份
-3. **导出Excel**：导出可阅读的Excel报表
-4. **容器备份**：备份Docker卷
-   ```bash
-   docker run --rm -v exam-scheduler-postgres-data:/data -v $(pwd):/backup alpine tar czf /backup/backup.tar.gz -C /data .
-   ```
+暂停写入并进行 PostgreSQL 全库备份，再用独立空库验证可恢复性。参见[备份与恢复](docs/操作手册.md)。页面上的版本、SQL 和 Excel 导出都无法用于完整恢复。
 
 ### Q: Docker启动后数据库连接失败？
 
 **A:** 排查步骤：
 
-1. 检查数据库容器是否健康：`docker-compose ps`
-2. 查看数据库日志：`docker-compose logs db`
+1. 检查数据库容器是否健康：`docker compose ps`
+2. 查看数据库日志：`docker compose logs db`
 3. 确认环境变量中的数据库地址正确
 4. 在Docker环境中应使用 `db` 作为主机名，而非 `localhost`
 
 ### Q: 如何升级系统？
 
-**A:** 升级步骤：
-
-```bash
-# 1. 拉取最新代码
-git pull origin main
-
-# 2. 重建镜像
-docker-compose build --no-cache
-
-# 3. 执行数据库迁移
-docker-compose up -d db
-docker-compose run --rm api alembic upgrade head
-
-# 4. 重启服务
-docker-compose up -d
-```
+核对本地分支和修改，先备份数据库并验证恢复。仅在干净的本地 `master` 分支使用 `git pull --ff-only origin master`。按[部署手册](OPERATIONS.md)重建镜像，在独立数据库副本完成[迁移演练](docs/migrations.md)后再安排停写升级。
 
 ## 版本历史
 
@@ -676,7 +627,7 @@ docker-compose up -d
 
 ## License
 
-本项目基于 [MIT License](LICENSE) 开源协议发布。
+本项目基于 MIT License 开源协议发布。
 
 Copyright (c) 2024 Exam Scheduler Team
 
