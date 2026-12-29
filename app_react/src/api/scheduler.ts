@@ -6,10 +6,12 @@ import apiClient from './client';
 import type { ApiResponse } from './types';
 import type { SchedulerConfig } from '@/types';
 import type { ValidationFields } from './validation';
+import type { VersionState } from './versionPolicy';
 
 // 请求/响应类型
 export interface SchedulerRunRequest {
-  course_ids: number[];
+  course_ids: number[] | null;
+  period_id?: number;
   strategy?: 'full' | 'public_only' | 'major_only';
   fixed_teachers_per_room?: 1 | 2;
   max_days?: number;
@@ -23,7 +25,7 @@ export interface SchedulerRunResponse {
   job_id: string;
   status: 'pending' | 'running' | 'completed' | 'failed' | 'completed_with_violations';
   created_at?: string;
-  result?: ValidationFields & {
+  result?: ValidationFields & VersionState & {
     version_id: number;
     version_no: string;
     success: boolean;

@@ -391,7 +391,7 @@ export default function ImportExportView() {
           </div>
 
           <div className="p-6 space-y-4">
-            <p className="text-sm text-amber-700 dark:text-amber-300">仅导出现行考表，尚未独立校验。请妥善保管下载文件。</p>
+            <p className="text-sm text-amber-700 dark:text-amber-300">仅导出现行考表。请核对正式版本并妥善保管下载文件。</p>
             {/* Excel Export */}
             <button
               onClick={handleExportExcel}

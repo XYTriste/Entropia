@@ -11,7 +11,19 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import get_db
 from app.main import app
-from app.models import AuditLog, Class, Classroom, Course, CourseClass, Major, Teacher, TimeSlot
+from app.models import (
+    ExamPeriod,
+    Exam,
+    ScheduleVersion,
+    AuditLog,
+    Class,
+    Classroom,
+    Course,
+    CourseClass,
+    Major,
+    Teacher,
+    TimeSlot,
+)
 from app.models.teacher import TeacherType
 from scripts.init_db import initialize
 
@@ -89,7 +101,7 @@ async def test_concurrent_calendars_and_drafts(pg_sessions, access_codes):
             job = response.json()["data"]
             assert job["status"] == "completed", job
             assert job["result"]["validation_status"] == "passed"
-            assert job["result"]["publishable"] is False
+            assert job["result"]["publishable"] is True
             return job["result"]["version_id"]
 
         first, second = await asyncio.gather(create_draft(), create_draft())
@@ -102,3 +114,40 @@ async def test_concurrent_calendars_and_drafts(pg_sessions, access_codes):
             assert await db.scalar(sa.select(sa.func.count()).select_from(Course)) == 1
             actors = (await db.scalars(sa.select(AuditLog.operator))).all()
             assert actors == ["test-admin"] * 4
+
+        # 同一个基线的两个草稿独立连接抢占发布，只有一个成功。
+        async def publish(version_id, revision):
+            return await client.post(
+                f"/api/scheduler/apply/{version_id}",
+                json={"expected_revision": revision, "reason": "并发演练"},
+            )
+
+        results = await asyncio.gather(publish(first, 0), publish(second, 0))
+        assert sorted(r.status_code for r in results) == [200, 409], [r.text for r in results]
+        winner = first if results[0].status_code == 200 else second
+        assert (await publish(winner, 0)).json()["data"]["replayed"]
+        async with pg_sessions() as db:
+            period = await db.scalar(sa.select(ExamPeriod))
+            assert period.active_version_id == winner and period.revision == 1
+            assert await db.scalar(sa.select(sa.func.sum(Teacher.current_slots))) == 4
+            assert await db.scalar(sa.select(sa.func.count()).select_from(Exam)) == 1
+            assert (
+                await db.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(AuditLog)
+                    .where(AuditLog.action == "publish")
+                )
+                == 1
+            )
+        third = await create_draft()
+        assert (await publish(third, 1)).status_code == 200
+        rollback = await client.post(
+            f"/api/scheduler/rollback/{winner}",
+            json={"expected_revision": 2, "reason": "跨会话回滚"},
+        )
+        assert rollback.status_code == 200, rollback.text
+        async with pg_sessions() as db:
+            assert await db.scalar(sa.select(ExamPeriod.active_version_id)) == winner
+            assert await db.scalar(sa.select(ExamPeriod.revision)) == 3
+            assert (await db.get(ScheduleVersion, third)).status.value == "archived"
+            assert await db.scalar(sa.select(sa.func.sum(Teacher.current_slots))) == 4

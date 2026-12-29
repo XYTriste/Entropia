@@ -183,6 +183,18 @@ def _solve(
                 time_slot_ids=sorted(sessions),
             )
 
+    # 局部重排必须原样保留未选与锁定考试。把既有教师占用也写入联合模型。
+    pinned_fixed = set()
+    pinned_patrol = set()
+    for sid, session in sessions.items():
+        for exam in session.exams:
+            if exam.preserved:
+                for post in exam.teacher_assignments:
+                    if post.role == "fixed":
+                        pinned_fixed.add((sid, post.teacher_id))
+                    else:
+                        pinned_patrol.add((session.half_day, post.teacher_id))
+
     model = cp_model.CpModel()
     fixed = {sid: [] for sid in sessions}
     patrol = {half: [] for half in half_days}
@@ -194,8 +206,12 @@ def _solve(
         x = {sid: model.NewBoolVar(f"fixed_{teacher.id}_{sid}") for sid in sessions}
         p = {h: model.NewBoolVar(f"patrol_{teacher.id}_{h}") for h in half_days}
         for half, sids in half_days.items():
+            if (half, teacher.id) in pinned_patrol:
+                model.Add(p[half] == 1)
             patrol[half].append(p[half])
             for sid in sids:
+                if (sid, teacher.id) in pinned_fixed:
+                    model.Add(x[sid] == 1)
                 fixed[sid].append(x[sid])
                 model.Add(x[sid] + p[half] <= 1)
 
@@ -322,8 +338,17 @@ def _assignments(
         ids = patrol[session.half_day]
         results.append(PatrolResult(sid, slot.day_of_week, slot.slot_code, ids.copy()))
         group = groups[session.half_day]
-        available = iter(fixed[sid])
+        kept = {
+            a.teacher_id
+            for e in session.exams
+            if e.preserved
+            for a in e.teacher_assignments
+            if a.role == "fixed"
+        }
+        available = (tid for tid in fixed[sid] if tid not in kept)
         for exam in session.exams:
+            if exam.preserved:
+                continue
             exam.teacher_assignments = [
                 ExamTeacher(exam.id, next(available), "fixed", room.classroom_id)
                 for room in exam.classroom_assignments

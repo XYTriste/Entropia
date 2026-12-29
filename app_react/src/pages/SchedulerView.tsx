@@ -27,8 +27,11 @@ import { readDraftReview, validationLabel } from '@/api/validation';
 import { requestError } from '@/api/client';
 import { getCourses } from '@/api/courses';
 import { runScheduler, getSchedulerConfig, saveSchedulerConfig, type SchedulerRunResponse } from '@/api/scheduler';
-import { getExamOverviewMatrix, getScheduleVersions, type OverviewMatrixResponse } from '@/api/results';
-import { generateTimeSlots, getTimeSlots } from '@/api/timeSlots';
+import { Link } from 'react-router-dom';
+import { getExamOverviewMatrix, type OverviewMatrixResponse } from '@/api/results';
+import { usePeriodSelection } from '@/hooks/useTimeSlots';
+import { courseScope, versionKind } from '@/api/versionPolicy';
+import PeriodPicker from '@/components/PeriodPicker';
 import { useSchedulerStatus } from '@/hooks/useScheduler';
 import type { Course } from '@/types';
 
@@ -39,10 +42,10 @@ export default function SchedulerView() {
     fixedProctorsPerRoom: 2,
     maxProctorDays: 3,
     noCrossDay: true,
-    examStartDate: '',
-    examWeeks: 1,
   });
-  const [selectedCourses, setSelectedCourses] = useState<number[]>([]);
+  const [selection, setSelectedCourses] = useState<number[] | null>(null);
+  const calendar = usePeriodSelection();
+  const { period } = calendar;
   const [isRunning, setIsRunning] = useState(false);
   const [logs, setLogs] = useState<string[]>([]);
   const [showResults, setShowResults] = useState(false);
@@ -50,8 +53,6 @@ export default function SchedulerView() {
   const [filterText, setFilterText] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [jobId, setJobId] = useState<string | null>(null);
-  const [dateError, setDateError] = useState(false);
-  const [dateShake, setDateShake] = useState(false);
   const [errorDialog, setErrorDialog] = useState<{ open: boolean; title: string; message: string }>({
     open: false,
     title: '',
@@ -99,50 +100,6 @@ export default function SchedulerView() {
 
   const [schedulerResult, setSchedulerResult] = useState<SchedulerRunResponse['result']>(null);
 
-  // 监听版本列表变化，当版本被删除时清除 schedulerResult
-  const { data: versionsData } = useQuery({
-    queryKey: ['scheduleVersions'],
-    queryFn: getScheduleVersions,
-  });
-
-  // 预加载时段数据，用于自动推断日期
-  const { data: timeSlotsData } = useQuery({
-    queryKey: ['timeSlots'],
-    queryFn: getTimeSlots,
-  });
-
-  useEffect(() => {
-    // 当版本列表为空时，清除 schedulerResult 并刷新课程列表
-    if (versionsData && versionsData.length === 0) {
-      setSchedulerResult(null);
-      setShowResults(false);
-      // 刷新课程列表（排考状态可能变化）
-      queryClient.invalidateQueries({ queryKey: ['courses'] });
-    } else if (versionsData && schedulerResult) {
-      // 检查当前 schedulerResult 的 version_id 是否还在版本列表中
-      const versionExists = versionsData.some((v: any) => v.id === schedulerResult.version_id);
-      if (!versionExists) {
-        setSchedulerResult(null);
-        setShowResults(false);
-      }
-    }
-  }, [versionsData]);
-
-  // 自动推断日期：当有生成时段且日期未设置时，自动填充最早日期
-  useEffect(() => {
-    if (timeSlotsData && timeSlotsData.length > 0 && !config.examStartDate) {
-      const generated = timeSlotsData.filter((ts) => ts.examDate);
-      if (generated.length > 0) {
-        const dates = generated.map((ts) => ts.examDate).filter(Boolean) as string[];
-        if (dates.length > 0) {
-          const minDate = dates.sort()[0];
-          const weeks = Math.max(1, Math.floor(generated.length / 20));
-          setConfig((prev) => ({ ...prev, examStartDate: minDate, examWeeks: weeks }));
-        }
-      }
-    }
-  }, [timeSlotsData]);
-  
   const updateJob = (status: SchedulerRunResponse) => {
     if (status.status === 'pending' || status.status === 'running') {
       setJobId(status.job_id);
@@ -161,7 +118,7 @@ export default function SchedulerView() {
     setSchedulerResult(result);
     const label = validationLabel(readDraftReview(result).status);
     setLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] 已保存草稿 ${result.version_no}，${label}。`]);
-    queryClient.invalidateQueries({ queryKey: ['scheduleVersions'] });
+    queryClient.invalidateQueries({ queryKey: ['versionIndex'] });
   };
 
   useSchedulerStatus(jobId || undefined, updateJob);
@@ -185,7 +142,7 @@ export default function SchedulerView() {
   }, [serverConfig]);
 
   // 转换后端数据为前端格式
-  const courses: Course[] = (coursesData?.items || []).map((c) => ({
+  const courses: Course[] = (coursesData?.items || []).filter(c => !('is_active' in c) || c.is_active !== false).map((c) => ({
     ...c,
     // 后端 course_type (public/major) -> 前端 type (公共课/专业课)
     type: c.course_type === 'public' ? '公共课' : '专业课',
@@ -193,7 +150,8 @@ export default function SchedulerView() {
     studentCount: c.student_count || 0,
   }));
 
-  // 已排考课程 ID 集合（基于 schedule_status）
+  const selectedCourses = selection ?? courses.map(c => c.id);
+  const scope = courseScope(courses, selectedCourses, config.strategy === 'all');
   const scheduledCourseIds = new Set<number>(
     courses.filter((c) => c.schedule_status === 'scheduled').map((c) => c.id)
   );
@@ -201,18 +159,6 @@ export default function SchedulerView() {
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [logs]);
-
-  // 生成时段 mutation
-  const generateSlotsMutation = useMutation({
-    mutationFn: () => generateTimeSlots(config.examStartDate, config.examWeeks),
-    onSuccess: (data) => {
-      queryClient.invalidateQueries({ queryKey: ['timeSlots'] });
-      toast.success(`已生成或复用 ${data.length} 个考试时段`);
-    },
-    onError: (error: any) => {
-      toast.error(requestError(error, '生成时段失败'));
-    },
-  });
 
   // 开始排考
   const runSchedulerMutation = useMutation({
@@ -231,32 +177,13 @@ export default function SchedulerView() {
     },
   });
 
-  const validateDate = (): boolean => {
-    if (!config.examStartDate) {
-      setDateError(true);
-      setDateShake(true);
-      setTimeout(() => setDateShake(false), 500);
-      toast.error('请先选择考试起始日期');
-      return false;
-    }
-    const d = new Date(config.examStartDate);
-    if (d.getUTCDay() !== 1) {
-      setDateError(true);
-      setDateShake(true);
-      setTimeout(() => setDateShake(false), 500);
-      toast.error('考试起始日期必须是周一');
-      return false;
-    }
-    setDateError(false);
-    return true;
-  };
-
-  const handleStart = async () => {
+  const handleStart = () => {
     if (selectedCourses.length === 0) {
       toast.warning('请先选择要排考的课程');
       return;
     }
-    if (!validateDate()) {
+    if (!period || calendar.error) {
+      toast.warning('请先选择或生成考试批次。');
       return;
     }
 
@@ -267,32 +194,19 @@ export default function SchedulerView() {
       return;
     }
     setIsRunning(true);
-    setLogs([`[${new Date().toLocaleTimeString()}] 正在确认考试时段并生成草稿…`]);
+    setLogs([`[${new Date().toLocaleTimeString()}] 正在为批次 #${period.id} 生成草稿…`]);
     setShowResults(false);
     setSchedulerResult(null);
-    // 相同参数复用原时段。即使已加载日历也要由服务端核对，避免按旧日期排考。
-    try {
-      await generateTimeSlots(config.examStartDate, config.examWeeks);
-      queryClient.invalidateQueries({ queryKey: ['timeSlots'] });
-    } catch (error) {
-      setIsRunning(false);
-      setErrorDialog({
-        open: true,
-        title: '无法确认考试时段',
-        message: requestError(error, '请检查起始日期和考试周数。'),
-      });
-      return;
-    }
-    // 使用点击时的课程和参数，避免等待时段核对期间的界面改动改变本次范围。
     runSchedulerMutation.mutate({
-      course_ids: selectedCourses,
+      course_ids: scope,
+      period_id: period.id,
       strategy: config.strategy === 'all' ? 'full' : config.strategy,
       fixed_teachers_per_room: config.fixedProctorsPerRoom as 1 | 2,
       enable_max_days_constraint: advancedConfig.enable_max_days_constraint,
       enable_day_continuity_constraint: config.noCrossDay,
       max_days: config.maxProctorDays,
-      exam_start_date: config.examStartDate,
-      exam_weeks: config.examWeeks,
+      exam_start_date: period.start_date,
+      exam_weeks: period.weeks,
     });
   };
 
@@ -305,19 +219,11 @@ export default function SchedulerView() {
       enable_max_days_constraint: advancedConfig.enable_max_days_constraint,
       enable_day_continuity_constraint: config.noCrossDay,
       max_days: config.maxProctorDays,
-      exam_start_date: config.examStartDate || undefined,
-      exam_weeks: config.examWeeks,
+      exam_start_date: period?.start_date ?? serverConfig?.exam_start_date,
+      exam_weeks: period?.weeks ?? serverConfig?.exam_weeks,
       ab_major_preference: advancedConfig.ab_major_preference,
       ab_major_tolerance: advancedConfig.ab_major_tolerance,
     });
-  };
-
-  const handleGenerateSlots = () => {
-    if (!config.examStartDate) {
-      toast.warning('请先选择考试起始日期');
-      return;
-    }
-    generateSlotsMutation.mutate();
   };
 
   const filteredCourses = courses.filter((c) =>
@@ -326,17 +232,16 @@ export default function SchedulerView() {
   );
 
   const toggleCourse = (id: number) => {
-    setSelectedCourses((prev) =>
-      prev.includes(id) ? prev.filter((c) => c !== id) : [...prev, id]
-    );
+    setSelectedCourses(selectedCourses.includes(id)
+      ? selectedCourses.filter(c => c !== id) : [...selectedCourses, id]);
   };
 
+  const allVisibleSelected = filteredCourses.length > 0 && filteredCourses.every(c => selectedCourses.includes(c.id));
   const toggleAll = () => {
-    if (selectedCourses.length === filteredCourses.length) {
-      setSelectedCourses([]);
-    } else {
-      setSelectedCourses(filteredCourses.map((c) => c.id));
-    }
+    const visibleIds = new Set(filteredCourses.map(c => c.id));
+    setSelectedCourses(allVisibleSelected
+      ? selectedCourses.filter(id => !visibleIds.has(id))
+      : [...new Set([...selectedCourses, ...visibleIds])]);
   };
 
   return (
@@ -352,7 +257,7 @@ export default function SchedulerView() {
           </div>
           <span className="status-badge-info self-start sm:self-auto">
             <Settings size={12} />
-            仅生成草稿 · 暂停发布
+            {scope === null ? '全量排考' : '局部排考'} · 先生成草稿
           </span>
         </div>
 
@@ -382,58 +287,8 @@ export default function SchedulerView() {
                   </div>
                 </div>
 
-                <div>
-                  <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-2">考试起始日期</label>
-                  <input
-                    type="date"
-                    value={config.examStartDate}
-                    onChange={(e) => {
-                      setConfig({ ...config, examStartDate: e.target.value });
-                      setDateError(false);
-                    }}
-                    className={`form-input-glass rounded-xl w-full transition-all ${
-                      dateError ? 'border-red-400 dark:border-red-500 ring-2 ring-red-200 dark:ring-red-900/50' : ''
-                    } ${dateShake ? 'animate-shake' : ''}`}
-                  />
-                  {dateError && (
-                    <p className="mt-1 text-xs text-red-500">起始日期必须是周一</p>
-                  )}
-                </div>
-
-                <div className="flex gap-3">
-                  <div className="flex-1">
-                    <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-2">考试周数</label>
-                    <div className="relative">
-                      <select
-                        value={config.examWeeks}
-                        onChange={(e) => setConfig({ ...config, examWeeks: Number(e.target.value) })}
-                        className="form-input-glass rounded-xl appearance-none w-full pr-10"
-                      >
-                        {[1, 2, 3, 4].map((n) => (
-                          <option key={n} value={n}>{n} 周</option>
-                        ))}
-                      </select>
-                      <ChevronDown size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-[#C8CDD3] pointer-events-none" />
-                    </div>
-                  </div>
-                  <div className="flex-1 flex items-end">
-                    <button
-                      onClick={handleGenerateSlots}
-                      disabled={isRunning || generateSlotsMutation.isPending || !config.examStartDate}
-                      className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-white/60 dark:bg-[#21262D]/80 hover:bg-[#D4A373]/10 text-[#8C959F] dark:text-[#8B949E] hover:text-[#D4A373] rounded-xl text-sm font-medium transition-all disabled:opacity-50"
-                    >
-                      {generateSlotsMutation.isPending ? (
-                        <Loader2 size={14} className="animate-spin" />
-                      ) : (
-                        <Clock size={14} />
-                      )}
-                      生成或复用
-                    </button>
-                  </div>
-                </div>
-                <p className="text-xs text-[#8C959F] dark:text-[#8B949E]">
-                  相同日期、周数和模板将复用原时段。已有日历时不能覆盖，生成草稿前会再次核对。
-                </p>
+                <PeriodPicker selection={calendar} disabled={isRunning} />
+                <p className="text-xs opacity-80">局部排考默认只生成预览。同批次已有生效版本时，可保留其他课程和已锁定的考试，形成完整派生版本。</p>
                 <div>
                   <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-2">每教室固定监考人数</label>
                   <div className="flex gap-3">
@@ -611,7 +466,7 @@ export default function SchedulerView() {
                   </button>
                   <button
                     onClick={handleStart}
-                    disabled={!serverConfig || generateSlotsMutation.isPending || saveConfigMutation.isPending || isRunning || selectedCourses.length === 0 || runSchedulerMutation.isPending}
+                    disabled={!serverConfig || !period || Boolean(calendar.error) || saveConfigMutation.isPending || isRunning || selectedCourses.length === 0 || runSchedulerMutation.isPending}
                     className="flex-[2] btn-amber flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     {runSchedulerMutation.isPending ? (
@@ -691,7 +546,7 @@ export default function SchedulerView() {
                       onClick={toggleAll}
                       className="px-3 py-2 text-xs text-[#8C959F] dark:text-[#8B949E] hover:text-[#D4A373] bg-white/60 dark:bg-[#21262D]/80 hover:bg-[#D4A373]/5 rounded-xl transition-all"
                     >
-                      {selectedCourses.length === filteredCourses.length ? '取消全选' : '全选'}
+                      {allVisibleSelected ? '取消全选' : '全选'}
                     </button>
                   </div>
                 </div>
@@ -756,14 +611,18 @@ export default function SchedulerView() {
             {showResults && schedulerResult && (
               <div className="glass-card rounded-3xl p-6 space-y-5" aria-live="polite">
                 <h2 className="font-display text-base font-medium">排考草稿 {schedulerResult.version_no}</h2>
+                <p className="text-sm">{schedulerResult.period_id ? `批次 #${schedulerResult.period_id}` : '历史版本'} · {versionKind(schedulerResult.kind)} · 当前修订 {schedulerResult.revision ?? '未知'}</p>
                 <p className="text-sm">
                   {schedulerResult.success ? '引擎已完成计算' : '引擎报告排考异常，可能存在缺项'}。
-                  已安排 {schedulerResult.exams_scheduled} 门课程，用时 {schedulerResult.solve_time}。
+                  已安排 {schedulerResult.exams_scheduled} 场考试，用时 {schedulerResult.solve_time}。
                 </p>
+                {schedulerResult.block_reason && <p className="text-sm text-amber-700 dark:text-amber-300">{schedulerResult.block_reason}</p>}
                 <EngineNotes review={readDraftReview(schedulerResult)} />
 
-                {/* Result Actions */}
-                <div className="flex gap-3">
+                <Link className="block text-sm underline" to={`/results?version=${schedulerResult.version_id}`}>
+                  查看版本和发布条件
+                </Link>
+                <div className="flex gap-2 flex-wrap">
                   <button
                     className="flex-1 btn-amber text-sm flex items-center justify-center gap-2"
                     onClick={() => setShowDetailModal(true)}

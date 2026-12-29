@@ -38,7 +38,7 @@ const kpiColors: Record<string, { bg: string; text: string; glow?: string }> = {
 const quickActions = [
   { label: '生成草稿', path: '/scheduler', icon: Play, color: '#6395C3' },
   { label: '查看结果', path: '/results', icon: BarChart3, color: '#6B9B8A' },
-  { label: '微调只读', path: '/adjustments', icon: Edit3, color: '#C5AC74' },
+  { label: '调整考表', path: '/adjustments', icon: Edit3, color: '#C5AC74' },
   { label: '导入导出', path: '/import-export', icon: Upload, color: '#9C81AF' },
   { label: '基础数据', path: '/base-data', icon: Settings, color: '#C9916B' },
 ];
@@ -52,7 +52,7 @@ export default function DashboardView() {
   const [isTyping, setIsTyping] = useState(false);
   const [isBackendOnline, setIsBackendOnline] = useState(false);  // 后端服务状态
   const chatEndRef = useRef<HTMLDivElement>(null);
-  const { kpiData, loading: kpiLoading, error: kpiError } = useKPIData();
+  const { kpiData, validationStatus, loading: kpiLoading, error: kpiError } = useKPIData();
 
   // 检测后端服务状态
   const checkBackendStatus = useCallback(async () => {
@@ -399,11 +399,13 @@ export default function DashboardView() {
                 冲突检测状态
               </h3>
               <div className="space-y-3 text-sm">
-                <p className="flex items-center justify-center gap-2 font-medium text-amber-700 dark:text-amber-300">
-                  <AlertTriangle size={18} /> 未校验
-                </p>
-                <p>现行考表的冲突数未知。可在排考结果页按版本查看草稿生成时的独立校验报告。</p>
-                <p>应用、回滚、手动微调及调剂已暂停。</p>
+                {validationStatus === 'passed'
+                  ? <p className="text-center font-medium text-emerald-700 dark:text-emerald-300">现行版本已通过独立校验</p>
+                  : <p className="flex items-center justify-center gap-2 font-medium text-amber-700 dark:text-amber-300">
+                      <AlertTriangle size={18} /> 未校验
+                    </p>}
+                <p>请到排考结果页选择具体版本，查看该版本的校验报告。</p>
+                <p>正式考表由管理员在版本详情中发布或回滚。</p>
               </div>
             </div>
           </div>
@@ -411,7 +413,8 @@ export default function DashboardView() {
 
         {/* Quick Actions */}
         <div className={`grid grid-cols-2 md:grid-cols-3 gap-3 md:gap-4 ${canWrite ? 'lg:grid-cols-5' : 'lg:grid-cols-4'}`}>
-          {quickActions.filter(action => canWrite || action.path !== '/scheduler').map((action, index) => {
+          {quickActions.filter(action => (canWrite || action.path !== '/scheduler') &&
+            (isAdmin || action.path !== '/adjustments')).map((action, index) => {
             const Icon = action.icon;
             return (
               <button

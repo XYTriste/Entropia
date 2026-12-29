@@ -16,7 +16,7 @@ interface ValidationReport {
 
 export interface ValidationFields {
   validation_status: ValidationStatus;
-  publishable: false;
+  publishable: boolean;
   validation: ValidationReport | null;
 }
 

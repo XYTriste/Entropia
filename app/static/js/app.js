@@ -96,10 +96,202 @@ const App = {
     status: null,
     courses: [],
     selectedCourses: new Set(),
+    periods: [],
   },
 
   // 批量选择状态
   selectedIds: [],
+
+  versions: {
+    kind(kind) {
+      if (kind?.startsWith('adjust:')) return '调整';
+      switch (kind) {
+        case 'full': return '全量排考';
+        case 'partial': return '局部排考';
+        case 'derived': return '派生版本';
+        case 'undo': return '撤销调整';
+        default: return '历史版本';
+      }
+    },
+    metadata(version) {
+      const escape = value => App.utils.escapeHtml(String(value));
+      const period = version.period_id ? '批次 #' + escape(version.period_id) : '未托管历史 · 只读';
+      const parent = version.parent_version_id ? '#' + escape(version.parent_version_id) : '无';
+      const changes = version.snapshot?.format === 4 && version.snapshot.changes;
+      const id = n => Number.isSafeInteger(n) ? '#' + n : '未知';
+      const details = row => {
+        if (!Array.isArray(row?.rooms) || !Array.isArray(row.teachers)) return '缺少明细';
+        const teachers = row.teachers.filter(Array.isArray).map(([t, role, room]) =>
+          id(t) + (role === 'patrol' ? ' 巡考' : ' 固定岗 ' + (room ? id(room) : ''))).join('、');
+        return `时段 ${id(row.time_slot_id)} · ${row.is_locked ? '已锁定' : '未锁定'} · 考场 ${row.rooms.map(id).join('、')} · 监考 ${teachers}`;
+      };
+      const diff = Array.isArray(changes) && changes.length
+        ? '<details><summary>相对父版本的调整（' + changes.length + ' 场）</summary>' +
+          changes.map(row => '<p class="mt-2">考试 ' + id(row?.exam_id) + '<br>' + details(row?.before) + '<br>→ ' + details(row?.after) + '</p>').join('') + '</details>'
+        : '';
+      return `<div class="my-2 break-words">
+        <p>${period} · ${App.versions.kind(version.kind)} · 版本 #${escape(version.id ?? version.version_id ?? '--')}${version.active ? ' · 当前生效' : ''}</p>
+        <p>操作人 ${escape(version.operator || '未记录')} · 来源版本 ${parent} · 基准修订 ${escape(version.base_revision ?? '无')} · 当前修订 ${escape(version.revision ?? '未知')}</p>
+        ${version.reason ? '<p>操作理由　' + escape(version.reason) + '</p>' : ''}
+        ${diff}
+        ${version.block_reason ? '<p class="text-warning">' + escape(version.block_reason) + '</p>' : ''}
+      </div>`;
+    },
+    action(version) {
+      if (App.identity?.role !== 'admin' || !version.period_id || version.active !== false ||
+          version.block_reason || version.kind === 'partial' ||
+          !Number.isSafeInteger(version.id) || !Number.isSafeInteger(version.revision) || version.revision < 0 ||
+          App.cache.versionIndex?.revision !== version.revision || App.validation.read(version).status !== 'passed') return null;
+      if (version.publishable === true && !version.rollbackable) return 'apply';
+      if (version.rollbackable === true && !version.publishable) return 'rollback';
+      return null;
+    },
+    async refresh() {
+      App.cache.timeSlots = null;
+      App.cache.examOverview = null;
+      App.cache.versionIndex = null;
+      App.scheduler.periods = [];
+      await Promise.all([App.pages.results(), App.pages.dashboard()]);
+    },
+    canAdjust(version, undo = false) {
+      return App.identity?.role === 'admin' && version.active === true && version.status === 'published' &&
+        version.period_id && version.snapshot?.format === 4 && Number.isSafeInteger(version.revision) &&
+        App.cache.versionIndex?.active_version_id === version.id && App.cache.versionIndex.revision === version.revision &&
+        App.validation.read(version).status === 'passed' && (undo ? version.undoable === true : version.adjustable === true);
+    },
+    renderAdjustments(panel, version) {
+      const append = (tag, text, className) => {
+        const el = document.createElement(tag);
+        el.className = className;
+        el.textContent = text;
+        panel.appendChild(el);
+        return el;
+      };
+      if (App.versions.canAdjust(version, true)) {
+        append('button', '撤销最近调整…', 'btn btn-secondary btn-sm mt-3').onclick = () =>
+          App.versions.confirm(version, { path: '/adjustments/undo-last', body: { operation_id: version.id },
+            title: '撤销最近调整', summary: '恢复为版本 #' + version.parent_version_id + ' 的安排，生成新版本。' });
+      }
+      if (!App.versions.canAdjust(version)) return;
+      const exams = version.snapshot.exams;
+      if (!Array.isArray(exams) || !exams.length) return;
+      append('p', '调整正式考表，先选择场次', 'font-medium mt-3');
+      const select = append('select', '', 'form-select mt-2');
+      select.setAttribute('aria-label', '考试场次');
+      select.add(new Option('请选择场次', ''));
+      for (const e of exams) {
+        select.add(new Option(`#${e.exam_id} · ${e.course_name} ${e.exam_label || ''} · ${e.exam_date} ${e.slot_code}${e.is_locked ? ' · 已锁定' : ''}`, String(e.exam_id)));
+      }
+      const fields = append('div', '', 'flex flex-wrap gap-2 mt-2');
+      select.onchange = () => {
+        fields.innerHTML = '';
+        const exam = exams.find(e => e.exam_id === Number(select.value));
+        if (!exam) return;
+        const summary = select.selectedOptions[0].text;
+        const exam_id = exam.exam_id;
+        const addAction = (title, path, body, note = '') => {
+          const button = document.createElement('button');
+          button.className = 'btn btn-secondary btn-sm';
+          button.textContent = title + '…';
+          fields.appendChild(button);
+          button.onclick = () => App.versions.confirm(version, { path, body, title, summary: summary + '。' + note });
+        };
+        addAction(exam.is_locked ? '解锁场次' : '锁定场次', '/adjustments/set-lock', { exam_id, is_locked: !exam.is_locked });
+        if (exam.is_locked) return;
+        addAction('重排巡考', '/adjustments/redo-patrol', { time_slot_id: exam.time_slot_id }, '影响本半天全部巡考。');
+        const swap = (title, path, url, sources, targets, body) => {
+          const button = document.createElement('button');
+          button.className = 'btn btn-secondary btn-sm';
+          button.textContent = title + '…';
+          fields.appendChild(button);
+          button.onclick = async () => {
+            fields.querySelector('.target-picker')?.remove();
+            const picker = document.createElement('div');
+            picker.className = 'target-picker w-full space-y-2';
+            fields.appendChild(picker);
+            const choose = (label, options) => {
+              const input = document.createElement('select');
+              input.className = 'form-select';
+              input.setAttribute('aria-label', label);
+              input.add(new Option(label, ''));
+              options.forEach(o => input.add(new Option('#' + o.id + ' · ' + o.name, String(o.id))));
+              picker.appendChild(input);
+              return input;
+            };
+            const from = sources && choose('请选择原对象', sources);
+            const rows = await App.api.getList(url).catch(() => null);
+            if (!rows || !picker.isConnected) return;
+            const to = choose('请选择新对象', targets(rows));
+            const next = document.createElement('button');
+            next.className = 'btn btn-primary btn-sm';
+            next.textContent = '核对' + title;
+            picker.appendChild(next);
+            next.onclick = () => {
+              if ((from && !from.value) || !to.value || from?.value === to.value) {
+                App.utils.showToast('请选择不同的有效对象。', 'warning');
+                return;
+              }
+              const source = sources?.find(o => o.id === Number(from?.value));
+              const change = (from ? from.selectedOptions[0].text : '') + ' → ' + to.selectedOptions[0].text;
+              App.versions.confirm(version, { path, body: body(source, Number(to.value)), title,
+                summary: summary + '。' + change + (source?.role === 'patrol' ? '。本半天全部巡考一并转交。' : '') });
+            };
+          };
+        };
+        swap('更改时段', '/adjustments/move-exam-time', '/time-slots/?period_id=' + version.period_id, null,
+          rows => rows.filter(r => r.exam_date && r.id !== exam.time_slot_id).map(r => ({ id: r.id, name: r.exam_date + ' ' + r.slot_code })),
+          (_, new_time_slot_id) => ({ exam_id, new_time_slot_id }));
+        swap('更换考场', '/adjustments/change-classroom', '/classrooms/?all=true&is_active=true',
+          exam.classrooms.map(r => ({ id: r.classroom_id, name: r.classroom_name })), rows => rows,
+          (from, new_classroom_id) => ({ exam_id, old_classroom_id: from.id, new_classroom_id }));
+        swap('转交监考', '/transfer/transfer', '/teachers/?all=true&is_active=true',
+          exam.teachers.map(t => ({ id: t.teacher_id, role: t.role, name: t.teacher_name + (t.role === 'patrol' ? '（巡考）' : '（固定）') })),
+          rows => rows.filter(t => t.max_slots !== 0),
+          (from, to_teacher_id) => ({ exam_id, from_teacher_id: from.id, to_teacher_id, role: from.role }));
+      };
+    },
+    confirm(version, change = null) {
+      const allowed = () => change
+        ? App.versions.canAdjust(version, change.path === '/adjustments/undo-last')
+        : App.versions.action(version);
+      const action = allowed();
+      if (!action || App.versions.saving) return;
+      const title = change?.title || (action === 'apply' ? '发布' : '回滚');
+      const current = App.cache.versionIndex.active_version_id;
+      const expected_revision = version.revision;
+      const note = change ? '批次 #' + Number(version.period_id) + '。' + App.utils.escapeHtml(change.summary)
+        : '目标为批次 #' + Number(version.period_id) + ' 的版本 #' + Number(version.id);
+      App.utils.showModal(title + ' · 正式考表', `
+        <p>当前版本 ${current ? '#' + Number(current) : '无'}，${note}。依据修订 ${expected_revision}，提交后服务端将再次校验。</p>
+        <label class="form-label mt-3" for="officialReason">${title}理由（1–255 字）</label>
+        <textarea id="officialReason" rows="3" maxlength="255" class="form-input" required></textarea>
+        <label class="block mt-3"><input type="checkbox" id="officialConfirm"> 已核对批次和版本，确认变更正式考表</label>
+      `, async () => {
+        const reason = document.getElementById('officialReason').value.trim();
+        if (!reason || Array.from(reason).length > 255 || !document.getElementById('officialConfirm').checked) {
+          App.utils.showToast('请填写理由，并勾选确认。', 'warning');
+          return false;
+        }
+        if (App.versions.saving) return false;
+        if (action !== allowed() || String(version.id) !== document.getElementById('resultVersionSelect').value) {
+          App.utils.showToast('版本已变化，请重新核对。', 'warning');
+          return;
+        }
+        App.versions.saving = true;
+        document.getElementById('modalConfirmBtn').disabled = true;
+        try {
+          const path = change?.path ?? '/scheduler/' + action + '/' + version.id;
+          const { data } = await App.api.post(path, { ...change?.body, expected_revision, reason });
+          App.utils.showToast(`正式考表已切换至版本 #${data.version_id}，修订 ${data.revision}。`, 'success');
+        } catch (error) {
+          if (error.status === 409) App.utils.showToast('操作未生效，请核对冲突提示和刷新后的版本。', 'warning');
+        } finally {
+          App.versions.saving = false;
+          await App.versions.refresh();
+        }
+      }, '确认' + title);
+    },
+  },
 
   validation: {
     label(status) {
@@ -164,10 +356,10 @@ const App = {
     render({ status, issues, notes }) {
       const escape = App.utils.escapeHtml;
       const color = status === 'passed' ? 'text-success' : status === 'failed' ? 'text-danger' : 'text-warning';
-      let html = `<p class="font-semibold ${color} my-2">${App.validation.label(status)} · 暂停发布和回滚</p>`;
+      let html = `<p class="font-semibold ${color} my-2">${App.validation.label(status)}</p>`;
       html += status === 'unverified'
         ? '<p>缺少可用的独立校验报告，冲突情况未知。</p>'
-        : '<p>校验仅覆盖生成当时选定的课程，可能只含部分考试。即使通过也不能发布，现行考表保持不变。</p>';
+        : '<p>校验仅覆盖生成当时选定的课程，可能只含部分考试。局部草稿不能发布。发布或回滚前，服务端会再次校验。</p>';
       if (status === 'failed') {
         html += issues.length
           ? `<details open class="my-2"><summary>校验错误（${issues.length} 项）</summary>
@@ -232,7 +424,7 @@ const App = {
             message = errorData.message;
           }
         }
-        throw new Error(message);
+        throw Object.assign(new Error(message), { status: response.status });
       }
         if (response.status === 204) return null;
         const contentType = response.headers.get('content-type');
@@ -456,7 +648,7 @@ const App = {
   nav: {
     to(pageName) {
       if (['adjustments', 'transfer'].includes(pageName)) {
-        App.utils.showToast('现行考表只读，暂不支持微调、调剂或撤销。', 'warning');
+        App.utils.showToast('请在排考结果页查看当前版本及可用操作。', 'warning');
         return;
       }
       App.currentPage = pageName;
@@ -571,6 +763,11 @@ const App = {
       const type = App.currentBaseDataType;
       const pg = App.pagination[type];
       if (!pg) return;
+      const slots = type === 'timeSlots';
+      document.getElementById('slotPeriodControl').hidden = !slots;
+      for (const id of ['btnAddBaseRecord', 'btnBatchDelete']) {
+        document.getElementById(id).style.display = slots ? 'none' : '';
+      }
 
       // Define columns and fetch data based on type
       let columns = [];
@@ -673,7 +870,16 @@ const App = {
             ];
             data = await App.api.getList('/majors/');
             break;
-          case 'timeSlots':
+          case 'timeSlots': {
+            const select = document.getElementById('slotPeriodSelect');
+            const previous = Number(select.value) || App.scheduler.periodId;
+            const periods = await App.api.getList('/time-slots/periods');
+            const period = periods.find(p => p.id === previous) || periods.find(p => p.active_version_id) || periods[0];
+            select.innerHTML = '';
+            if (period) {
+              periods.forEach(p => select.add(new Option(`#${p.id} · ${p.start_date} 起 ${p.weeks} 周`, String(p.id))));
+              select.value = String(period.id);
+            } else select.add(new Option('暂无托管批次', ''));
             columns = [
               { header: 'ID', key: 'id', width: '60px' },
               { header: '星期', key: 'day_of_week', render: (r) => ['一', '二', '三', '四', '五'][r.day_of_week - 1] || r.day_of_week, width: '60px' },
@@ -681,10 +887,12 @@ const App = {
               { header: '开始时间', key: 'start_time' },
               { header: '结束时间', key: 'end_time' },
               { header: '连续', key: 'is_continuous', render: (r) => `<span class="badge ${r.is_continuous !== false ? 'badge-success' : 'badge-danger'}">${r.is_continuous !== false ? '是' : '否'}</span>` },
-              { header: '操作', render: (r) => `<div class="flex gap-1"><button class="btn btn-primary btn-xs" onclick="App.handlers.editItem('${type}', ${r.id})"><i class="fas fa-edit"></i></button><button class="btn btn-danger btn-xs" onclick="App.handlers.deleteItem('${type}', ${r.id})"><i class="fas fa-trash"></i></button></div>`, width: '90px' },
+              { header: '考试日期', key: 'exam_date', render: r => App.utils.escapeHtml(r.exam_date || '模板') },
             ];
-            data = await App.api.getList('/time-slots/');
+            data = await App.api.getList('/time-slots/' + (period ? '?period_id=' + period.id : ''));
+            if (period && String(period.id) !== select.value) return;
             break;
+          }
         }
       } catch (e) {
         App.utils.showToast(`加载${type}数据失败`, 'error');
@@ -692,6 +900,7 @@ const App = {
       }
 
       // Cache
+      if (type !== App.currentBaseDataType) return;
       App.cache[type] = data;
 
       // Filter
@@ -708,7 +917,7 @@ const App = {
       const pageData = data.slice(start, start + pg.pageSize);
 
       // Add selection column
-      columns.unshift({
+      if (!slots) columns.unshift({
         header: '<input type="checkbox" class="form-checkbox" id="selectAllCheckbox" onclick="App.handlers.toggleSelectAllRows(this.checked)">',
         render: (r) => `<input type="checkbox" class="form-checkbox row-checkbox" value="${r.id}" ${App.selectedIds.includes(r.id) ? 'checked' : ''} onchange="App.handlers.handleRowSelect(this)">`,
         width: '40px'
@@ -720,13 +929,21 @@ const App = {
 
     // ---- 自动排考 ----
     async scheduler() {
-      // Load courses list for selection
+      await App.handlers.loadPeriods();
       try {
-        const courses = await App.api.getList('/courses/');
-        App.cache.courses = courses;
+        const allCourses = await App.api.getList('/courses/?all=true');
+        App.cache.courses = allCourses;
+        const courses = allCourses.filter(c => c.is_active !== false);
+        const previous = App.scheduler.courses;
+        const selected = App.scheduler.selectedCourses;
+        const allSelected = previous.every(c => selected.has(String(c.id)));
         App.scheduler.courses = courses;
-        App.renderSchedulerCourseList(courses);
+        App.scheduler.selectedCourses = new Set(courses.map(c => String(c.id)).filter(id => allSelected || selected.has(id)));
+        document.getElementById('courseSelectAll').checked = allSelected;
+        App.handlers.filterCourseList();
       } catch {
+        App.scheduler.courses = [];
+        App.scheduler.selectedCourses.clear();
         document.getElementById('schedulerCourseList').innerHTML = '<tr><td colspan="6" class="text-center text-gray-400 py-8">加载课程列表失败</td></tr>';
       }
       // Load schedule config
@@ -751,17 +968,28 @@ const App = {
       const panel = document.getElementById('resultValidationReport');
       select.innerHTML = '<option value="">请选择排考版本</option>';
       panel.textContent = '正在读取版本列表…';
+      const official = document.getElementById('officialVersion');
+      official.textContent = '正在核对当前版本…';
+      App.cache.versionIndex = null;
       try {
-        const versions = await App.api.getList('/scheduler/versions');
+        const { data } = await App.api.get('/scheduler/versions');
+        const versions = data.items;
+        App.cache.versionIndex = data;
         App.cache.versions = versions;
+        const current = versions.find(v => v.id === data.active_version_id);
+        official.textContent = current
+          ? `正式考表 · 批次 #${current.period_id} · 版本 #${current.id} · 修订 ${data.revision}`
+          : '暂无已发布的托管版本，既有考表只读';
         for (const version of versions) {
-          const state = version.status === 'draft' ? '草稿' : version.status === 'published' ? '已发布' : '历史版本';
+          const state = version.active ? '生效中' : version.status === 'draft' ? '草稿' : '历史版本';
           const label = App.validation.label(version.validation_status);
-          select.add(new Option(`${version.version_no || 'V' + version.id} · ${state} · ${label}`, String(version.id)));
+          const period = version.period_id ? '批次 #' + version.period_id : '未托管';
+          select.add(new Option(`${period} · ${version.version_no || 'V' + version.id} · ${App.versions.kind(version.kind)} · ${state} · ${label}`, String(version.id)));
         }
-        panel.textContent = versions.length ? '选择版本可查看校验错误和引擎提示。' : '暂无排考版本。';
+        panel.textContent = versions.length ? '选择版本可查看校验报告及可用操作。' : '暂无排考版本。';
       } catch {
         panel.textContent = '无法读取版本列表，请稍后重试。';
+        official.textContent = '无法读取正式版本，请刷新重试。';
       }
       // Load current view
       await App.handlers.switchResultView(App.currentResultView);
@@ -1367,7 +1595,6 @@ const App = {
           'students': 'students',
           'courses': 'courses',
           'classes': 'classes',
-          'timeSlots': 'time-slots',
         };
         const entity = entityMap[App.currentBaseDataType];
         if (!entity) {
@@ -1394,6 +1621,73 @@ const App = {
     },
 
     // --- Scheduler ---
+    async loadPeriods(selectedId) {
+      const select = document.getElementById('schedulerPeriodSelect');
+      const previous = selectedId ?? Number(select.value);
+      select.disabled = true;
+      select.innerHTML = '';
+      App.scheduler.periods = [];
+      document.getElementById('schedulerPeriodSetup').hidden = true;
+      const summary = document.getElementById('periodSummary');
+      try {
+        const periods = await App.api.getList('/time-slots/periods');
+        App.scheduler.periods = periods;
+        const canCreate = App.identity?.role === 'admin' || (!periods.length && App.identity?.role === 'operator');
+        select.add(new Option('请选择考试批次', ''));
+        for (const p of periods) {
+          select.add(new Option(`#${p.id} · ${p.start_date} 起 ${p.weeks} 周` +
+            (p.active_version_id ? ' · 已发布 #' + p.active_version_id : ''), String(p.id)));
+        }
+        if (canCreate) select.add(new Option(periods.length ? '另建考试批次' : '生成首个批次', '0'));
+        select.value = periods.some(p => p.id === previous) ? String(previous)
+          : periods.length === 1 ? String(periods[0].id) : !periods.length && canCreate ? '0' : '';
+        select.disabled = false;
+        await App.handlers.choosePeriod();
+      } catch {
+        summary.textContent = '无法读取批次，请重新进入自动排考页面。';
+      }
+    },
+    async choosePeriod() {
+      const select = document.getElementById('schedulerPeriodSelect');
+      const period = App.scheduler.periods.find(p => p.id === Number(select.value));
+      App.scheduler.periodId = period?.id;
+      const summary = document.getElementById('periodSummary');
+      document.getElementById('schedulerPeriodSetup').hidden = select.value !== '0';
+      summary.textContent = '';
+      if (!period) return;
+      summary.textContent = '正在读取考试日历…';
+      try {
+        const slots = await App.api.getList('/time-slots/?period_id=' + period.id);
+        if (Number(select.value) !== period.id) return;
+        const dated = slots.filter(slot => slot.exam_date);
+        const dates = [...new Set(dated.map(slot => slot.exam_date))].sort();
+        summary.textContent = `共 ${dated.length} 个考试时段，${slots.length - dated.length} 个模板。` + dates.join('、');
+      } catch {
+        if (Number(select.value) === period.id) summary.textContent = '考试日历读取失败，请重新选择。';
+      }
+    },
+    async generatePeriod() {
+      const start_date = document.getElementById('periodStart').value;
+      const weeks = Number(document.getElementById('periodWeeks').value);
+      const new_period = App.scheduler.periods.length > 0;
+      const button = document.getElementById('btnGeneratePeriod');
+      if (button.disabled || (App.identity?.role !== 'admin' && (new_period || App.identity?.role !== 'operator'))) return;
+      if (new Date(start_date).getUTCDay() !== 1 || ![1, 2, 3, 4].includes(weeks)) {
+        App.utils.showToast('请选择起始周一和考试周数。', 'warning');
+        return;
+      }
+      button.disabled = true;
+      try {
+        const { data } = await App.api.post('/time-slots/generate', { start_date, weeks, new_period });
+        App.cache.timeSlots = null;
+        await App.handlers.loadPeriods(data.period_id);
+        App.utils.showToast('已选择批次 #' + data.period_id, 'success');
+      } catch (error) {
+        if (error.status === 409) await App.handlers.loadPeriods();
+      } finally {
+        button.disabled = false;
+      }
+    },
     selectAllCourses(select) {
       const checkboxes = document.querySelectorAll('#schedulerCourseList .course-checkbox');
       checkboxes.forEach(cb => {
@@ -1419,17 +1713,13 @@ const App = {
       const enableContinuity = document.getElementById('enableDayContinuityConstraint')?.checked ?? true;
       const maxDaysLimit = document.getElementById('maxDaysLimit')?.value || '3';
       try {
+        const { data } = await App.api.get('/scheduler/config');
+        const period = App.scheduler.periods.find(p => p.id === App.scheduler.periodId);
         await App.api.put('/scheduler/config', {
+          ...data,
+          exam_start_date: period?.start_date ?? data.exam_start_date,
+          exam_weeks: period?.weeks ?? data.exam_weeks,
           fixed_teachers_per_room: parseInt(fixedTeachers),
-          patrol_teacher_count_per_slot_pair: 2,
-          patrol_group_rules: [
-            { group_name: '5-2及理东二', patterns: ['5-2*', '理东二'] },
-            { group_name: '5-3', patterns: ['5-3*'] },
-          ],
-          classroom_priority_rules: [
-            { priority: 1, patterns: ['5-2*'] },
-            { priority: 2, patterns: ['5-3*'] },
-          ],
           enable_max_days_constraint: enableMaxDays,
           enable_day_continuity_constraint: enableContinuity,
           max_days: parseInt(maxDaysLimit),
@@ -1443,6 +1733,11 @@ const App = {
       const strategy = document.getElementById('schedulerStrategy').value;
       const courseIds = Array.from(App.scheduler.selectedCourses, Number);
       if (courseIds.length === 0) { App.utils.showToast('请至少选择一门课程', 'warning'); return; }
+      const periodId = Number(document.getElementById('schedulerPeriodSelect').value);
+      const period = App.scheduler.periods.find(p => p.id === periodId);
+      if (!period) { App.utils.showToast('请选择考试批次。', 'warning'); return; }
+      const all = strategy === 'full' && App.scheduler.courses.length &&
+        App.scheduler.courses.every(c => App.scheduler.selectedCourses.has(String(c.id)));
 
       document.getElementById('schedulerProgressPanel').style.display = 'block';
       document.getElementById('schedulerResultPanel').style.display = 'none';
@@ -1456,7 +1751,8 @@ const App = {
         const enableContinuity = document.getElementById('enableDayContinuityConstraint')?.checked ?? true;
         const maxDaysLimit = document.getElementById('maxDaysLimit')?.value || '3';
         const result = await App.api.post('/scheduler/run', {
-          course_ids: courseIds, strategy,
+          course_ids: all ? null : courseIds, strategy,
+          period_id: period.id, exam_start_date: period.start_date, exam_weeks: period.weeks,
           fixed_teachers_per_room: parseInt(fixedTeachers),
           enable_max_days_constraint: enableMaxDays,
           enable_day_continuity_constraint: enableContinuity,
@@ -1527,17 +1823,12 @@ const App = {
       document.getElementById('schedulerResultPanel').style.display = 'block';
       document.getElementById('schedulerProgressPanel').style.display = 'none';
       document.getElementById('schedulerResultBody').innerHTML = `
-        <div class="text-sm text-gray-600">已保存草稿 ${App.utils.escapeHtml(String(result.version_no || '--'))} · 已排 ${Number(result.exams_scheduled) || 0} 门课程 · 耗时 ${App.utils.escapeHtml(String(result.solve_time || '--'))}</div>
+        <div class="text-sm text-gray-600">已保存草稿 ${App.utils.escapeHtml(String(result.version_no || '--'))} · 已排 ${Number(result.exams_scheduled) || 0} 场考试 · 耗时 ${App.utils.escapeHtml(String(result.solve_time || '--'))}</div>
         ${result.success === false ? '<p class="text-danger">引擎报告排考异常，部分安排可能缺失。</p>' : ''}
+        ${App.versions.metadata(result)}
         ${App.validation.render(review)}
       `;
-      App.utils.showToast('已保存草稿 · ' + App.validation.label(review.status) + '，暂停发布。', review.status === 'passed' ? 'info' : 'warning');
-      // 刷新课程列表以更新排考状态
-      App.api.getList('/courses/').then(courses => {
-        App.scheduler.courses = courses;
-        App.cache.courses = courses;
-        App.renderSchedulerCourseList(courses);
-      }).catch(() => {});
+      App.utils.showToast('已保存草稿 · ' + App.validation.label(review.status) + '，请在排考结果中查看版本。', review.status === 'passed' ? 'info' : 'warning');
     },
     onSchedulerFailed(status) {
       const result = status.result || {};
@@ -2083,14 +2374,32 @@ const App = {
       const panel = document.getElementById('resultValidationReport');
       const versionId = select.value;
       if (!versionId) {
-        panel.textContent = '选择版本可查看校验错误和引擎提示。';
+        panel.textContent = '选择版本可查看校验报告及可用操作。';
         return;
       }
       panel.textContent = '正在读取生成时的校验报告…';
       try {
         const { data } = await App.api.get('/scheduler/versions/' + encodeURIComponent(versionId));
         if (select.value !== versionId) return;
-        panel.innerHTML = App.validation.render(App.validation.read(data));
+        panel.innerHTML = App.versions.metadata(data) + App.validation.render(App.validation.read(data));
+        if (String(data.id) !== versionId) return;
+        if (data.revision !== App.cache.versionIndex?.revision) {
+          const reload = document.createElement('button');
+          reload.className = 'btn btn-secondary btn-sm mt-3';
+          reload.textContent = '版本已变化，请刷新并重新核对';
+          reload.onclick = App.versions.refresh;
+          panel.appendChild(reload);
+          return;
+        }
+        const action = App.versions.action(data);
+        if (action) {
+          const button = document.createElement('button');
+          button.className = 'btn btn-primary btn-sm mt-3';
+          button.textContent = action === 'apply' ? '发布此版本…' : '回滚此版本…';
+          button.onclick = () => App.versions.confirm(data);
+          panel.appendChild(button);
+        }
+        App.versions.renderAdjustments(panel, data);
       } catch {
         if (select.value === versionId) panel.textContent = '无法读取该版本的校验报告，请重新选择版本。';
       }
@@ -3402,7 +3711,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const roles = {viewer: '查看', operator: '操作', exporter: '导出', admin: '管理员'};
   const {name, role} = App.identity;
   document.body.dataset.role = role;
-  notice.textContent = name + ' · ' + roles[role] + '　现行考表只读，发布、回滚、微调和调剂已暂停。';
+  notice.textContent = name + ' · ' + roles[role] + '　仅管理员可在排考结果中发布或回滚托管版本。';
   App.init();
   App.ui.initDashboardCollapse();
 });

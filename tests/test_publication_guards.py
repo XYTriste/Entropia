@@ -249,27 +249,6 @@ async def test_snapshot_cannot_approve_itself(client, db_session, versions):
     await assert_protected(client, db_session, f"apply/{draft.id}", "尚无独立")
 
 
-@pytest.fixture
-async def full_inputs(
-    client,
-    db_session,
-    sample_classes,
-    sample_classrooms,
-    sample_teachers,
-    sample_time_slots,
-):
-    course = Course(name="新课", course_type=CourseType.MAJOR)
-    db_session.add(course)
-    await db_session.flush()
-    group = sample_classes[0]
-    db_session.add(CourseClass(course_id=course.id, class_id=group.id, grade=group.grade))
-    await db_session.commit()
-    generated = await client.post(
-        "/api/time-slots/generate", json={"start_date": "2026-06-01", "weeks": 1}
-    )
-    assert generated.status_code == 200, generated.text
-
-
 async def test_recheck_inputs_before_saving_draft(client, db_session, full_inputs, monkeypatch):
     # 模拟求解结束、保存前关联资料已消失，拒绝保存过期草稿。
     async def remove_links(db, *, exclusive):
@@ -293,7 +272,7 @@ async def test_full_run_stays_draft(client, db_session, full_inputs):
     result = job["result"]
     assert result["validation_status"] == "passed"
     assert result["validation"] == {"valid": True, "issues": []}
-    assert result["publishable"] is False
+    assert result["publishable"] is True
     version_id = result["version_id"]
     await assert_protected(client, db_session, f"apply/{version_id}", "发布前复核")
     assert (await db_session.get(ScheduleVersion, version_id)).status == ScheduleVersionStatus.DRAFT
@@ -322,7 +301,8 @@ async def test_do_not_accept_incomplete_calendar_with_correct_row_count(
     slot = await db_session.scalar(
         select(TimeSlot).where(TimeSlot.exam_date.is_not(None), TimeSlot.slot_code == "T1")
     )
-    slot.slot_code = "T2"
+    # 重复节次已受唯一索引保护。另造一个不会触发唯一异常的错位节次。
+    slot.slot_code = "T5"
     await db_session.commit()
     job = (await client.post("/api/scheduler/run", json={})).json()["data"]
     assert job["status"] == "failed" and "重复" in job["error"]

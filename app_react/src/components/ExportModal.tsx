@@ -87,7 +87,7 @@ export default function ExportModal({
 
         {/* Content */}
         <div className="p-6 space-y-5">
-          <p className="text-sm text-amber-700 dark:text-amber-300">导出内容未通过独立校验，请先核对再使用。</p>
+          <p className="text-sm text-amber-700 dark:text-amber-300">仅导出现行考表，请核对版本和批次后再使用。</p>
           <div className="space-y-3">
             <label className="text-sm font-medium text-[#1F2328] dark:text-[#E6EDF3]">
               选择版本

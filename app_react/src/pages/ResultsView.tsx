@@ -22,7 +22,10 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import RollingNumber from '@/components/RollingNumber';
 import ExportModal, { type ExportFormat } from '@/components/ExportModal';
-import { getDraftReview, getExamOverviewMatrix, getPatrolMatrix, getTeacherGanttData, getClassroomMatrix, getBatchClassSchedule, getCourseExams, getScheduleVersions, getTeacherDayDistribution } from '@/api/results';
+import { useSearchParams } from 'react-router-dom';
+import VersionActions from '@/components/VersionActions';
+import { versionKind } from '@/api/versionPolicy';
+import { getDraftReview, getExamOverviewMatrix, getPatrolMatrix, getTeacherGanttData, getClassroomMatrix, getBatchClassSchedule, getCourseExams, getVersionIndex, getTeacherDayDistribution } from '@/api/results';
 import { validationLabel } from '@/api/validation';
 import { getCourses } from '@/api/courses';
 import { deleteScheduleVersion } from '@/api/scheduler';
@@ -52,7 +55,13 @@ const patrolColors: Record<string, string> = {
 export default function ResultsView() {
   const { canExport, isAdmin } = useAccess();
   const [currentPanel, setCurrentPanel] = useState<ResultPanelType>('overview');
-  const [activeVersionId, setActiveVersionId] = useState<number | null>(null);
+  const [params, setParams] = useSearchParams();
+  const edit = params.get('edit');
+  const id = Number(params.get('version'));
+  const activeVersionId = Number.isSafeInteger(id) && id > 0 ? id : null;
+  const setActiveVersionId = useCallback((id: number | null) => {
+    setParams(id ? { version: String(id) } : {}, { replace: true });
+  }, [setParams]);
   const [searchQuery] = useState('');
   const [expandedTeacher, setExpandedTeacher] = useState<number | null>(null);
   const [expandedCourses, setExpandedCourses] = useState<Set<number>>(new Set());
@@ -163,12 +172,20 @@ export default function ResultsView() {
   }, []);
 
   // 获取排考版本列表
-  const { data: versionsData, refetch: refetchVersions } = useQuery({
-    queryKey: ['scheduleVersions'],
-    queryFn: getScheduleVersions,
+  const { data: index, refetch: refetchVersions, isError: versionsError, isFetching: loadingIndex } = useQuery({
+    queryKey: ['versionIndex'],
+    queryFn: getVersionIndex,
   });
+  const versionsData = index?.items;
+  const official = versionsData?.find(v => v.id === index?.active_version_id);
 
-  const { data: review, isLoading: reviewLoading } = useQuery({
+  useEffect(() => {
+    if (!versionsError && !loadingIndex && isAdmin && edit && !activeVersionId && official) {
+      setParams({ version: String(official.id), edit }, { replace: true });
+    }
+  }, [isAdmin, edit, activeVersionId, official, setParams, versionsError, loadingIndex]);
+
+  const { data: detail, isLoading: reviewLoading, isError: reviewError } = useQuery({
     queryKey: ['draftReview', activeVersionId],
     queryFn: () => getDraftReview(activeVersionId!),
     enabled: activeVersionId !== null,
@@ -196,12 +213,14 @@ export default function ResultsView() {
     },
     onError: (error: any) => {
       toast.error(error?.response?.data?.detail || error?.message || '删除失败');
+      setDeleteModal(null);
+      refetchVersions();
     },
   });
 
   // 刷新所有面板数据
   const refreshAllPanels = useCallback(() => {
-    queryClient.invalidateQueries({ queryKey: ['scheduleVersions'] });
+    queryClient.invalidateQueries({ queryKey: ['versionIndex'] });
     queryClient.invalidateQueries({ queryKey: ['draftReview'] });
     queryClient.invalidateQueries({ queryKey: ['examOverviewMatrix'] });
     queryClient.invalidateQueries({ queryKey: ['teacherGanttData'] });
@@ -219,17 +238,15 @@ export default function ResultsView() {
   }, [versionsData, showAllVersions]);
 
   useEffect(() => {
-    if (activeVersionId && !filteredVersions.some(v => v.id === activeVersionId)) {
+    if (!versionsError && !loadingIndex && versionsData && activeVersionId &&
+        !filteredVersions.some(v => v.id === activeVersionId)) {
       setActiveVersionId(null);
     }
-  }, [filteredVersions, activeVersionId]);
+  }, [versionsData, filteredVersions, activeVersionId, setActiveVersionId, versionsError, loadingIndex]);
 
-  // 获取当前选中版本的状态
-  const currentVersionStatus = useMemo(() => {
-    if (activeVersionId == null || !versionsData) return null;
-    const version = versionsData.find((v: any) => v.id === activeVersionId);
-    return version?.status || null;
-  }, [activeVersionId, versionsData]);
+  const selected = versionsData?.find(v => v.id === activeVersionId);
+  const currentVersionStatus = selected?.status ?? null;
+  const canExportVersion = !activeVersionId || (currentVersionStatus === 'published' && selected?.active === true);
 
   // 获取总览矩阵数据
   const { data: overviewData } = useQuery({
@@ -516,15 +533,16 @@ export default function ResultsView() {
                 value={activeVersionId || ''}
                 onChange={(e) => {
                   const versionId = Number(e.target.value);
-                    setActiveVersionId(versionId || null);
+                  setActiveVersionId(versionId || null);
                 }}
                 className="form-input-glass rounded-xl appearance-none w-full pr-10 text-sm"
                 disabled={!filteredVersions || filteredVersions.length === 0}
               >
-                  <option value="">现行考表（未校验）</option>
+                  <option value="">现行考表{official ? ` · #${official.id}` : ''}</option>
                   {filteredVersions.map(v => (
                     <option key={v.id} value={v.id}>
-                      {v.version_no} · {v.status === 'published' ? '已发布' : v.status === 'draft' ? '草稿' : '历史版本'} · {validationLabel(v.validation_status)}
+                      {v.period_id ? '批次 #' + v.period_id : '未托管'} · {v.version_no} · {versionKind(v.kind)}
+                      {' · '}{v.active ? '生效中' : v.status === 'draft' ? '草稿' : '历史版本'} · {validationLabel(v.validation_status)}
                     </option>
                   ))}
               </select>
@@ -567,7 +585,7 @@ export default function ResultsView() {
             </div>
 
             {/* 删除当前版本按钮 - 放在课程详情按钮下方，保持安全距离 */}
-            {isAdmin && activeVersionId && currentVersionStatus === 'draft' && (
+            {isAdmin && !versionsError && activeVersionId && selected?.period_id && !selected.active && currentVersionStatus === 'draft' && (
               <button
                 onClick={() => {
                   const currentVersion = versionsData?.find((v: any) => v.id === activeVersionId);
@@ -592,16 +610,40 @@ export default function ResultsView() {
         {/* Main View */}
         <div className="flex-1 min-w-0">
           <div className="glass-card rounded-2xl p-4 mb-4 text-sm" aria-live="polite">
-            {activeVersionId ? (
+            {versionsError ? (
+              <p>无法读取版本列表。
+                <button type="button" className="underline" onClick={() => refetchVersions()}>重新读取</button>
+              </p>
+            ) : activeVersionId ? (
               <>
                 {versionsData?.find(v => v.id === activeVersionId)?.success === false &&
                   <p className="mb-2 text-red-600 dark:text-red-300">引擎报告排考异常，部分安排可能缺失。</p>}
-                {reviewLoading ? '正在读取生成时的校验报告…' : review
-                  ? <EngineNotes review={review} />
-                  : <p>无法读取该版本的校验报告，请刷新重试。发布和回滚仍暂停。</p>}
+                {reviewLoading ? '正在读取版本及校验报告…' : !reviewError && detail && detail.version.id === activeVersionId
+                  ? <>
+                      <EngineNotes review={detail.review} />
+                      {!!detail.changes?.length && (
+                        <details className="mt-3">
+                          <summary className="cursor-pointer">相对父版本的调整（{detail.changes.length} 场）</summary>
+                          <ul className="space-y-2 list-disc pl-5 mt-2 max-h-56 overflow-auto break-words">
+                            {detail.changes.map((line, i) => <li key={i}>{line}</li>)}
+                          </ul>
+                        </details>
+                      )}
+                      <VersionActions key={detail.version.id} exams={detail.exams} edit={edit}
+                        version={{ ...detail.version, validation_status: detail.review.status }}
+                        currentRevision={index?.revision} officialId={index?.active_version_id}
+                        onComplete={() => setActiveVersionId(null)} />
+                    </>
+                  : <p>无法读取该版本的校验报告，请刷新重试。</p>}
               </>
             ) : (
-              <p>现行考表未校验，冲突数未知。应用、回滚、微调和调剂已暂停。</p>
+              <p>{!index ? '正在核对当前版本…' : official
+                ? `正式考表 · 批次 #${official.period_id} · 版本 #${official.id} · 修订 ${index.revision}。请选择具体版本查看校验报告和可用操作。`
+                : '当前没有已发布的托管版本，既有考表仅供查看。请选择具体版本查看校验报告和可用操作。'}
+                {official && <button type="button" className="ml-2 underline" onClick={() => setActiveVersionId(official.id)}>
+                  查看生效版本{isAdmin && official.adjustable ? '及调整选项' : ''}
+                </button>}
+              </p>
             )}
           </div>
           {renderPanel()}
@@ -661,7 +703,7 @@ export default function ResultsView() {
           </div>
         )}
 
-      {canExport && exportModalOpen && (!activeVersionId || currentVersionStatus === 'published') && (
+      {canExport && exportModalOpen && canExportVersion && (
         <ExportModal
           open
           onClose={() => setExportModalOpen(false)}
@@ -721,7 +763,7 @@ export default function ResultsView() {
                 <RefreshCw size={14} />
                 刷新数据
               </button>
-              {canExport && (activeVersionId && currentVersionStatus !== 'published' ? (
+              {canExport && (!canExportVersion ? (
                 <p className="text-xs">草稿和归档仅供查看，暂不支持导出。</p>
               ) : (
                 <button

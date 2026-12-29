@@ -7,10 +7,10 @@ export default function EngineNotes({ review }: { review: ReturnType<typeof read
 
   return (
     <section className="space-y-2 text-sm break-words">
-      <p className={`font-medium ${color}`}>{validationLabel(status)} · 暂停发布和回滚</p>
+      <p className={`font-medium ${color}`}>{validationLabel(status)}</p>
       <p>{status === 'unverified'
         ? '缺少可用的独立校验报告，冲突情况未知。'
-        : '校验仅覆盖生成当时选定的课程，可能只含部分考试。即使通过也不能发布，现行考表保持不变。'}</p>
+        : '校验仅覆盖生成当时选定的课程，可能只含部分考试。局部草稿不能发布。发布或回滚前，服务端会再次校验。'}</p>
       {status === 'failed' && (issues.length ? (
         <details open>
           <summary className="cursor-pointer font-medium">校验错误（{issues.length} 项）</summary>

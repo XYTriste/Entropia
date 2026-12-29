@@ -49,6 +49,8 @@ class Identity(BaseModel):
 
 def permission_for(method: str, path: str) -> Permission:
     """使用路由模板，不依据客户端传入的原始路径、操作人或角色。"""
+    if method == "POST" and path.startswith(("/api/adjustments/", "/api/transfer/")):
+        return "admin"
     if method == "DELETE" or path.startswith(ADMIN_PATHS):
         return "admin"
     if path.startswith("/api/import-export/export/"):
@@ -105,6 +107,16 @@ class BusinessRouter(APIRouter):
     def add_api_route(self, path: str, endpoint: Callable[..., Any], **kwargs: Any) -> None:
         methods = set(kwargs.get("methods") or ["GET"])
         exporting = path.startswith("/api/import-export/export/")
+        if path.startswith(
+            (
+                "/api/scheduler/apply/",
+                "/api/scheduler/rollback/",
+                "/api/adjustments/",
+                "/api/transfer/",
+            )
+        ):
+            # 版本切换在同一事务内记录操作人、原因及前后版本。幂等重试不重复写入。
+            return super().add_api_route(path, endpoint, **kwargs)
         if not exporting and methods <= {"GET", "HEAD"}:
             return super().add_api_route(path, endpoint, **kwargs)
 
@@ -142,20 +154,38 @@ class BusinessRouter(APIRouter):
         super().add_api_route(path, audited, **kwargs)
 
 
-async def pause_adjustments(request: Request) -> None:
-    """两套现行表调剂接口共用保护，读接口保留。"""
+async def require_managed_schedule(request: Request, db: AsyncSession = Depends(get_db)) -> None:
+    """历史实表只有完成核对并纳入版本管理后才允许调整。"""
     path = request.scope["route"].path
     if request.method not in ("GET", "HEAD") and path.startswith(
         ("/api/adjustments/", "/api/transfer/")
     ):
-        raise HTTPException(409, "现行考表暂为只读，微调、调剂及撤销已暂停。")
+        from sqlalchemy import select
+        from app.models.exam_period import ExamPeriod
+
+        if not await db.scalar(
+            select(ExamPeriod.active_version_id).where(ExamPeriod.active_version_id.is_not(None))
+        ):
+            raise HTTPException(409, "没有已核验的现行版本，禁止修改或撤销。")
 
 
 async def protect_current_schedule(request: Request, db: AsyncSession = Depends(get_db)) -> None:
     """冻结会改动现行安排的写入口。时段、删除、清空和版本另有更严格的专用检查。"""
+    path = request.scope["route"].path
+    if request.method == "GET" and path.startswith(
+        (
+            "/api/exams/",
+            "/api/kpi/",
+            "/api/teachers/",
+            "/api/scheduler/versions",
+            "/api/scheduler/status/",
+            "/api/time-slots/",
+        )
+    ):
+        # 防止一次多表查询中途切换正式版本。
+        await lock_schedule_inputs(db)
     if request.method not in ("POST", "PUT", "PATCH"):
         return
-    path = request.scope["route"].path
     if path.startswith(
         (
             "/api/teachers/",

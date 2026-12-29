@@ -16,7 +16,7 @@ export interface KPIDataResponse {
   classroom_utilization: number;
   teacher_assignment_rate: number;
   conflict_count: number | null;
-  validation_status: 'unverified';
+  validation_status: 'unverified' | 'passed';
   student_flow: number;
   avg_classroom_load: number;
 }

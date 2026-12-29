@@ -69,7 +69,9 @@ class CoursePlanner:
         self.busy: dict[int, _Occupancy] = defaultdict(_Occupancy)
         self.exams: list[Exam] = []
 
-    def plan(self, courses: list[Course]) -> tuple[list[Exam], list[ValidationIssue]]:
+    def plan(
+        self, courses: list[Course], retained: list[Exam] | None = None
+    ) -> tuple[list[Exam], list[ValidationIssue]]:
         for rule in self.priority or []:
             if (
                 not isinstance(rule, dict)
@@ -87,7 +89,20 @@ class CoursePlanner:
                     )
                 ]
         issues = []
+        kept = set()
+        for exam in retained or []:
+            kept.add(exam.course_id)
+            exam.preserved = True
+            members = {
+                a.class_id for room in exam.classroom_assignments for a in room.class_assignments
+            }
+            groups = [l.class_ for l in exam.course.class_links if l.class_id in members]
+            self._reserve(exam, groups, exam.course.course_type == "public")
+        # 局部重排保留的编号可能不连续。新编号从已有最大值之后开始。
+        self.next_exam_id = max((e.id for e in self.exams), default=0) + 1
         for course in sorted(courses, key=_course_order):
+            if course.id in kept:
+                continue
             issue = self._place(course)
             if issue:
                 issues.append(issue)
@@ -156,12 +171,12 @@ class CoursePlanner:
                     continue
                 slots.append(second)
 
-            if not public and any(self.busy[s.id].public for s in slots):
+            if any(self.busy[s.id].room_ids and self.busy[s.id].public != public for s in slots):
                 continue
 
             trial = []
             for slot, groups in zip(slots, papers, strict=True):
-                exam_id = len(self.exams) + len(trial) + 1
+                exam_id = self.next_exam_id + len(trial)
                 label = ("A" if not trial else "B") if course.needs_ab else None
                 exam = self._try_paper(course, slot, groups, exam_id, label)
                 if isinstance(exam, ValidationIssue):
@@ -171,6 +186,7 @@ class CoursePlanner:
             else:
                 for exam, groups in zip(trial, papers, strict=True):
                     self._reserve(exam, groups, public)
+                self.next_exam_id += len(trial)
                 return None
         return reason
 

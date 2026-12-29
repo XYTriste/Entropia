@@ -50,7 +50,7 @@ async def has_active_schedule(db: AsyncSession, *, include_history: bool = False
 
 
 async def guard_no_schedule(db: AsyncSession) -> None:
-    """未引入考试批次前，保留所有版本依赖的资料。"""
+    """各批次共用的基础资料和模板须保留所有历史版本的引用。"""
     if await has_active_schedule(db, include_history=True):
         raise HTTPException(
             status_code=409,
@@ -89,6 +89,9 @@ async def guard_delete(
         courses = select(Course.id).where(Course.dept_assigned_time_slot_id.in_(ids))
         if await db.scalar(select(courses.exists())):
             raise HTTPException(status_code=409, detail="已有课程指定该时段，不能删除。")
+        dated = select(TimeSlot.id).where(TimeSlot.id.in_(ids), TimeSlot.exam_date.is_not(None))
+        if await db.scalar(select(dated.exists())):
+            raise HTTPException(status_code=409, detail="日期时段由考试批次管理，旧日历只读，不能单独删除。")
     elif model is Teacher or model is None:
         assigned = select(Teacher.id).where(Teacher.current_slots > 0)
         if model is Teacher:

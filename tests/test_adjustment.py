@@ -1,12 +1,11 @@
-"""隔离外层临时暂停策略，继续测试调整、调剂、撤销及审计业务。"""
+"""在发布后的版本上验证排考微调、调剂与精确撤销。"""
 
 import json
 
 import pytest
 from sqlalchemy import select
 
-from app.models import Exam, ExamClassroom, ExamTeacher, PatrolTeacher
-from app.models.exam import ExamStatus
+from app.models import AuditLog, Classroom, Exam, ExamClassroom, ExamTeacher, PatrolTeacher
 from app.models.exam_teacher import ExamTeacherRole
 from app.utils.validators import (
     validate_hc03_max_two_classes_per_room,
@@ -14,519 +13,537 @@ from app.utils.validators import (
     validate_hc05_teacher_max_slots,
     validate_hc06_patrol_teacher_count,
 )
-
-
-pytestmark = pytest.mark.usefixtures("legacy_adjustment_routes")
+from tests.adjustment_cases import (
+    data,
+    edit,
+    loads,
+    publish,
+    rejected,
+    slot,
+    snapshot,
+    substitute,
+    team,
+)
 
 
 @pytest.fixture
-async def other_exam(
-    db_session, sample_courses, sample_time_slots, sample_classrooms, sample_teachers
-):
-    """创建独立于 sample_exam 的考试，可指定与其共用的时段、教室或教师。"""
-
-    async def create(slot=1, room=1, teacher=2, role=ExamTeacherRole.FIXED):
-        assigned = sample_teachers[teacher]
-        classroom_id = sample_classrooms[room].id
-        exam = Exam(
-            course_id=sample_courses[3].id,
-            time_slot_id=sample_time_slots[slot].id,
-            status=ExamStatus.SCHEDULED,
-            classroom_assignments=[
-                ExamClassroom(classroom_id=classroom_id, total_students=40)
-            ],
-            teacher_assignments=[
-                ExamTeacher(
-                    teacher_id=assigned.id,
-                    role=role,
-                    classroom_id=(
-                        classroom_id if role == ExamTeacherRole.FIXED else None
-                    ),
-                )
-            ],
-        )
-        db_session.add(exam)
-        assigned.current_slots += 1
-        await db_session.flush()
-        return exam
-
-    return create
+async def plan(client, db_session, sample_time_slots):
+    return await publish(client, db_session)
 
 
-async def post(client, action, **fields):
-    return await client.post(
-        f"/api/adjustments/{action}", json={"reason": "监考安排变更", **fields}
+async def free_room(db, exam):
+    used = {r["classroom_id"] for r in exam["classrooms"]}
+    return await db.scalar(
+        select(Classroom.id)
+        .where(Classroom.id.not_in(used), Classroom.is_active, Classroom.capacity >= 25)
+        .order_by(Classroom.id)
     )
 
 
-def success(response):
-    assert response.status_code == 200, response.text
-    result = response.json()
-    assert result["code"] == 0
-    assert result["data"]["success"] is True
-    return result["data"]
-
-
-def rejected(response, expected):
-    assert response.status_code == 400, response.text
-    errors = response.json()["detail"]["errors"]
-    assert any(expected in error for error in errors), errors
-
-
-async def teachers(db_session, exam_id):
-    return set(
-        await db_session.scalars(
-            select(ExamTeacher.teacher_id).where(ExamTeacher.exam_id == exam_id)
-        )
-    )
+async def confirm_undo(client, change, original):
+    undone = await edit(client, "adjustments/undo-last", revision=change["revision"])
+    assert undone["parent_version_id"] == change["version_id"]
+    restored = await snapshot(client, undone["version_id"])
+    assert restored["exams"] == original["exams"]
+    assert restored["patrol_teachers"] == original["patrol_teachers"]
+    return undone
 
 
 class TestAdjustTimeSlot:
-    async def test_move_and_undo(
-        self, client, db_session, sample_exam, sample_time_slots
-    ):
-        initial = sample_exam.time_slot_id
-        target = sample_time_slots[1].id
-        data = success(
-            await post(
-                client,
-                "move-exam-time",
-                exam_id=sample_exam.id,
-                new_time_slot_id=target,
+    async def test_move_keeps_coverage_and_undo_restores_loads(self, client, db_session, plan):
+        exam, remaining = plan["exams"]
+        initial = await loads(db_session)
+        destination = await slot(db_session, "T3")
+        change = await edit(
+            client,
+            "adjustments/move-exam-time",
+            exam_id=exam["exam_id"],
+            new_time_slot_id=destination,
+        )
+        moved = await snapshot(client, change["version_id"])
+        first, second = moved["exams"]
+        assert first["time_slot_id"] == destination and first["slot_code"] == "T3"
+        assert second == remaining
+        assert set(team(first, "patrol")).isdisjoint(team(second, "patrol"))
+        actual = set(
+            await db_session.execute(select(PatrolTeacher.time_slot_id, PatrolTeacher.teacher_id))
+        )
+        expected = {(e["time_slot_id"], t) for e in moved["exams"] for t in team(e, "patrol")}
+        assert actual == expected
+        assert sum((await loads(db_session)).values()) == sum(initial.values()) + 2
+        await confirm_undo(client, change, plan)
+        assert await loads(db_session) == initial
+
+    async def test_room_occupied(self, client, db_session, plan):
+        a, b = plan["exams"]
+        assert a["classrooms"][0]["classroom_id"] == b["classrooms"][0]["classroom_id"]
+        reason = await rejected(
+            client,
+            db_session,
+            "adjustments/move-exam-time",
+            exam_id=a["exam_id"],
+            new_time_slot_id=b["time_slot_id"],
+        )
+        assert "HC-15" in reason
+
+    async def test_teacher_occupied(self, client, db_session, sample_time_slots):
+        parallel = await publish(client, db_session, parallel=True, limit=2)
+        a, b = parallel["exams"]
+        await edit(
+            client,
+            "adjustments/move-exam-time",
+            exam_id=b["exam_id"],
+            new_time_slot_id=await slot(db_session, "T3"),
+        )
+        await edit(
+            client,
+            "adjustments/change-teacher",
+            revision=2,
+            exam_id=b["exam_id"],
+            old_teacher_id=team(b)[0],
+            new_teacher_id=team(a)[0],
+        )
+        reason = await rejected(
+            client,
+            db_session,
+            "adjustments/move-exam-time",
+            revision=3,
+            exam_id=b["exam_id"],
+            new_time_slot_id=a["time_slot_id"],
+        )
+        assert "HC-17" in reason
+
+    async def test_cannot_move_across_periods(self, client, db_session, plan):
+        other = data(
+            await client.post(
+                "/api/time-slots/generate",
+                json={"start_date": "2026-07-06", "weeks": 1, "new_period": True},
             )
         )
-        assert data["exam_id"] == sample_exam.id
-        await db_session.refresh(sample_exam)
-        assert sample_exam.time_slot_id == target
-        undo = success(await client.post("/api/adjustments/undo-last"))
-        assert undo["undone_action"] == "move_exam_time"
-        await db_session.refresh(sample_exam)
-        assert sample_exam.time_slot_id == initial
-
-    async def test_room_occupied(self, client, sample_exam, other_exam):
-        occupied = await other_exam(room=0)
-        resp = await post(
+        reason = await rejected(
             client,
-            "move-exam-time",
-            exam_id=sample_exam.id,
-            new_time_slot_id=occupied.time_slot_id,
+            db_session,
+            "adjustments/move-exam-time",
+            exam_id=plan["exams"][0]["exam_id"],
+            new_time_slot_id=other["items"][0]["id"],
         )
-        rejected(resp, "教室冲突")
+        assert "批次" in reason
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=pytest.fail.Exception,
-        reason="调整时段未校验固定监考教师在新时段的冲突",
-    )
-    async def test_teacher_occupied(self, client, sample_exam, other_exam):
-        occupied = await other_exam(teacher=0)
-        resp = await post(
+    async def test_invalid_slot(self, client, db_session, plan):
+        await rejected(
             client,
-            "move-exam-time",
-            exam_id=sample_exam.id,
-            new_time_slot_id=occupied.time_slot_id,
+            db_session,
+            "adjustments/move-exam-time",
+            status=404,
+            exam_id=plan["exams"][0]["exam_id"],
+            new_time_slot_id=99999,
         )
-        if resp.status_code == 200:
-            success(resp)
-            pytest.fail("同一教师被允许在同一时段监考两场不同的考试")
-        rejected(resp, "教师")
 
-    async def test_invalid_slot(self, client, sample_exam):
-        resp = await post(
-            client, "move-exam-time", exam_id=sample_exam.id, new_time_slot_id=99999
-        )
-        rejected(resp, "不存在")
-
-    async def test_missing_reason(self, client, sample_exam, sample_time_slots):
-        resp = await client.post(
-            "/api/adjustments/move-exam-time",
-            json={
-                "exam_id": sample_exam.id,
-                "new_time_slot_id": sample_time_slots[1].id,
-            },
-        )
+    @pytest.mark.parametrize("invalid", ["missing", "spaces", "revision"])
+    async def test_requires_reason_and_revision(self, client, plan, invalid):
+        exam = plan["exams"][0]
+        body = {
+            "exam_id": exam["exam_id"],
+            "new_time_slot_id": 99999,
+            "expected_revision": 1,
+            "reason": "调班",
+        }
+        if invalid == "spaces":
+            body["reason"] = "   "
+        else:
+            body.pop("reason" if invalid == "missing" else "expected_revision")
+        resp = await client.post("/api/adjustments/move-exam-time", json=body)
         assert resp.status_code == 422
-        assert resp.json()["detail"][0]["loc"] == ["body", "reason"]
+        assert resp.json()["detail"][0]["loc"][-1] == (
+            "expected_revision" if invalid == "revision" else "reason"
+        )
 
-    async def test_locked_exam(
-        self, client, db_session, sample_exam, sample_time_slots
-    ):
-        sample_exam.is_locked = True
-        await db_session.commit()
-        exam_id, initial = sample_exam.id, sample_exam.time_slot_id
-        resp = await post(
+    async def test_audit_log(self, client, db_session, plan):
+        change = await edit(
             client,
-            "move-exam-time",
-            exam_id=exam_id,
-            new_time_slot_id=sample_time_slots[1].id,
+            "adjustments/move-exam-time",
+            exam_id=plan["exams"][0]["exam_id"],
+            new_time_slot_id=await slot(db_session, "T3"),
         )
-        rejected(resp, "锁定")
-        assert (
-            await db_session.scalar(select(Exam.time_slot_id).where(Exam.id == exam_id))
-            == initial
+        log = await db_session.scalar(
+            select(AuditLog).where(AuditLog.action == "adjust:move_exam_time")
         )
-
-    async def test_audit_log(self, client, sample_exam, sample_time_slots):
-        initial, target = sample_exam.time_slot_id, sample_time_slots[1].id
-        success(
-            await post(
-                client,
-                "move-exam-time",
-                exam_id=sample_exam.id,
-                new_time_slot_id=target,
-            )
-        )
-        response = await client.get("/api/audit-logs/")
-        assert response.status_code == 200
-        entries = response.json()["data"]["items"]
-        assert {item["action"] for item in entries} == {"move_exam_time", "api_write"}
-        (log,) = [item for item in entries if item["action"] == "move_exam_time"]
-        assert log["action"] == "move_exam_time"
-        assert log["entity_type"] == "exam"
-        assert log["entity_id"] == sample_exam.id
-        assert log["operator"] == "test-admin"
-        assert log["reason"] == "监考安排变更"
-        assert log["created_at"]
-        assert json.loads(log["old_value"])["time_slot_id"] == initial
-        assert json.loads(log["new_value"])["time_slot_id"] == target
+        assert log.entity_type == "schedule_version"
+        assert log.entity_id == change["version_id"]
+        assert log.operator == "test-admin"
+        assert log.reason == "紧急调班"
+        assert log.created_at
+        assert json.loads(log.old_value) == {
+            "version_id": change["parent_version_id"],
+            "revision": 1,
+            "period_id": change["period_id"],
+        }
+        assert json.loads(log.new_value) == {
+            "version_id": change["version_id"],
+            "revision": 2,
+            "period_id": change["period_id"],
+        }
 
 
 class TestAdjustClassroom:
-    @pytest.fixture
-    def change_room(self, client, sample_exam, sample_classrooms):
-        async def change():
-            return await post(
-                client,
-                "change-classroom",
-                exam_id=sample_exam.id,
-                old_classroom_id=sample_classrooms[0].id,
-                new_classroom_id=sample_classrooms[1].id,
+    async def test_change_and_undo_restore_fixed_posts(self, client, db_session, plan):
+        exam = plan["exams"][0]
+        old = exam["classrooms"][0]["classroom_id"]
+        new = await free_room(db_session, exam)
+        change = await edit(
+            client,
+            "adjustments/change-classroom",
+            exam_id=exam["exam_id"],
+            old_classroom_id=old,
+            new_classroom_id=new,
+        )
+
+        async def check_projection(expected):
+            assert (
+                await db_session.scalar(
+                    select(ExamClassroom.classroom_id).where(
+                        ExamClassroom.exam_id == exam["exam_id"]
+                    )
+                )
+                == expected
             )
+            fixed = await db_session.scalars(
+                select(ExamTeacher.classroom_id).where(
+                    ExamTeacher.exam_id == exam["exam_id"],
+                    ExamTeacher.role == ExamTeacherRole.FIXED,
+                )
+            )
+            assert fixed.all() == [expected, expected]
 
-        return change
+        await check_projection(new)
+        await confirm_undo(client, change, plan)
+        await check_projection(old)
 
-    async def test_change_room(
-        self, change_room, db_session, sample_exam, sample_classrooms
-    ):
-        data = success(await change_room())
-        assert data["exam_id"] == sample_exam.id
-        await db_session.refresh(sample_exam)
-        target = sample_classrooms[1].id
-        assert [room.classroom_id for room in sample_exam.classroom_assignments] == [
-            target
-        ]
-        assert [
-            teacher.classroom_id for teacher in sample_exam.teacher_assignments
-        ] == [target, target]
+    @pytest.mark.parametrize("capacity,error", [(10, "容量不足"), (80, "停用")])
+    async def test_unavailable(self, client, db_session, plan, capacity, error):
+        exam = plan["exams"][0]
+        new = await db_session.scalar(select(Classroom.id).where(Classroom.capacity == capacity))
+        reason = await rejected(
+            client,
+            db_session,
+            "adjustments/change-classroom",
+            exam_id=exam["exam_id"],
+            old_classroom_id=exam["classrooms"][0]["classroom_id"],
+            new_classroom_id=new,
+        )
+        assert error in reason
 
-    async def test_capacity_insufficient(
-        self, change_room, db_session, sample_classrooms
-    ):
-        sample_classrooms[1].capacity = 49
-        await db_session.flush()
-        rejected(await change_room(), "容量不足")
+    async def test_occupied(self, client, db_session, sample_time_slots):
+        a, b = (await publish(client, db_session, parallel=True))["exams"]
+        reason = await rejected(
+            client,
+            db_session,
+            "adjustments/change-classroom",
+            exam_id=a["exam_id"],
+            old_classroom_id=a["classrooms"][0]["classroom_id"],
+            new_classroom_id=b["classrooms"][0]["classroom_id"],
+        )
+        assert "HC-15" in reason
 
-    async def test_inactive(self, change_room, db_session, sample_classrooms):
-        sample_classrooms[1].is_active = False
-        await db_session.flush()
-        rejected(await change_room(), "停用")
-
-    async def test_occupied(self, change_room, other_exam):
-        await other_exam(slot=0)
-        rejected(await change_room(), "教室冲突")
-
-    @pytest.mark.xfail(
-        strict=True, raises=pytest.fail.Exception, reason="更换教室未检查考试锁定状态"
-    )
-    async def test_locked_exam(self, change_room, db_session, sample_exam):
-        sample_exam.is_locked = True
-        await db_session.flush()
-        resp = await change_room()
-        if resp.status_code == 200:
-            success(resp)
-            pytest.fail("锁定场次仍可更换教室")
-        rejected(resp, "锁定")
-
-    @pytest.mark.xfail(
-        strict=True,
-        raises=pytest.fail.Exception,
-        reason="撤销换教室后，固定监考教师仍指向新教室",
-    )
-    async def test_undo_restores_teacher_rooms(
-        self, change_room, client, db_session, sample_exam, sample_classrooms
-    ):
-        success(await change_room())
-        data = success(await client.post("/api/adjustments/undo-last"))
-        assert data["undone_action"] == "change_classroom"
-        await db_session.refresh(sample_exam)
-        original = sample_classrooms[0].id
-        assert sample_exam.classroom_assignments[0].classroom_id == original
-        rooms = [teacher.classroom_id for teacher in sample_exam.teacher_assignments]
-        if rooms == [sample_classrooms[1].id] * 2:
-            pytest.fail("两名固定监考仍在撤销前的教室")
-        assert rooms == [original, original]
+    async def test_lock_rejects_move_and_change_room_until_unlocked(self, client, db_session, plan):
+        exam = plan["exams"][0]
+        eid = exam["exam_id"]
+        await edit(client, "adjustments/set-lock", exam_id=eid, is_locked=True)
+        assert await db_session.scalar(select(Exam.is_locked).where(Exam.id == eid)) is True
+        args = dict(
+            exam_id=eid,
+            old_classroom_id=exam["classrooms"][0]["classroom_id"],
+            new_classroom_id=await free_room(db_session, exam),
+        )
+        room = await rejected(
+            client, db_session, "adjustments/change-classroom", revision=2, **args
+        )
+        moved = await rejected(
+            client,
+            db_session,
+            "adjustments/move-exam-time",
+            revision=2,
+            exam_id=eid,
+            new_time_slot_id=await slot(db_session, "T3"),
+        )
+        assert "锁定" in room and "锁定" in moved
+        await edit(client, "adjustments/set-lock", revision=2, exam_id=eid, is_locked=False)
+        assert await db_session.scalar(select(Exam.is_locked).where(Exam.id == eid)) is False
+        await edit(client, "adjustments/change-classroom", revision=3, **args)
 
 
 class TestAdjustTeacher:
-    @pytest.mark.parametrize(
-        "other,role,warning",
-        [
-            (2, ExamTeacherRole.FIXED, None),
-            (35, ExamTeacherRole.FIXED, "策略平衡"),
-            (2, ExamTeacherRole.PATROL, "监考类型变更"),
-        ],
-    )
-    async def test_swap(
-        self,
-        client,
-        db_session,
-        sample_exam,
-        sample_teachers,
-        other_exam,
-        other,
-        role,
-        warning,
-    ):
-        second = await other_exam(teacher=other, role=role)
-        first_teacher, second_teacher = sample_teachers[0], sample_teachers[other]
-        data = success(
-            await post(
-                client,
-                "teacher-swap",
-                teacher_a_id=first_teacher.id,
-                teacher_b_id=second_teacher.id,
-                exam_a_id=sample_exam.id,
-                exam_b_id=second.id,
-            )
-        )
-        assert data["swapped_exams"] == [sample_exam.id, second.id]
-        assert await teachers(db_session, sample_exam.id) == {
-            second_teacher.id,
-            sample_teachers[1].id,
-        }
-        assert await teachers(db_session, second.id) == {first_teacher.id}
-        assert first_teacher.current_slots == second_teacher.current_slots == 1
-        if warning:
-            assert any(warning in message for message in data["warnings"])
+    @pytest.mark.parametrize("path", ["teacher-transfer", "change-teacher"])
+    async def test_exact_limit_and_undo_restore_counts(self, client, db_session, plan, path):
+        exam = plan["exams"][0]
+        source = team(exam)[0]
+        target = await substitute(db_session, part_time=True)
+        before = await loads(db_session)
+        if path == "teacher-transfer":
+            fields = dict(from_teacher_id=source, to_teacher_id=target)
         else:
-            assert data["warnings"] == []
+            fields = dict(old_teacher_id=source, new_teacher_id=target)
+        change = await edit(client, f"adjustments/{path}", exam_id=exam["exam_id"], **fields)
+        assert "兼职" in change["warnings"][0]
+        after = await loads(db_session)
+        assert (after[source], after[target]) == (0, 1)
+        assert team((await snapshot(client, change["version_id"]))["exams"][0]) == [
+            target,
+            team(exam)[1],
+        ]
+        await confirm_undo(client, change, plan)
+        assert await loads(db_session) == before
 
-    @pytest.mark.parametrize("action", ["teacher-transfer", "change-teacher"])
-    async def test_replace(
-        self, action, client, db_session, sample_exam, sample_teachers
-    ):
-        source, target = sample_teachers[0], sample_teachers[35]
-        if action == "teacher-transfer":
-            fields = {"from_teacher_id": source.id, "to_teacher_id": target.id}
-        else:
-            fields = {"old_teacher_id": source.id, "new_teacher_id": target.id}
-        data = success(await post(client, action, exam_id=sample_exam.id, **fields))
-        assert any("兼职" in message for message in data["warnings"])
-        assert await teachers(db_session, sample_exam.id) == {
-            target.id,
-            sample_teachers[1].id,
-        }
-        assert (source.current_slots, target.current_slots) == (0, 1)
-
-    async def test_transfer_max_slots(
-        self, client, db_session, sample_teachers, sample_exam
-    ):
-        target = sample_teachers[2]
-        target.current_slots = target.max_slots
-        await db_session.flush()
-        resp = await post(
+    async def test_transfer_max_slots(self, client, db_session, plan):
+        a, b = plan["exams"]
+        reason = await rejected(
             client,
-            "teacher-transfer",
-            exam_id=sample_exam.id,
-            from_teacher_id=sample_teachers[0].id,
-            to_teacher_id=target.id,
+            db_session,
+            "adjustments/teacher-transfer",
+            exam_id=a["exam_id"],
+            from_teacher_id=team(a)[0],
+            to_teacher_id=team(b)[0],
         )
-        assert resp.status_code == 400
-        assert "场次超限" in resp.json()["detail"]
+        assert "HC-05" in reason
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=pytest.fail.Exception,
-        reason="单场转移重复计入新增的一场，错误拒绝刚好满额的教师",
-    )
-    async def test_transfer_exactly_at_limit(
-        self, client, db_session, sample_teachers, sample_exam
-    ):
-        target = sample_teachers[2]
-        target.current_slots = target.max_slots - 1
-        await db_session.flush()
-        limit = target.max_slots
-        resp = await post(
+    async def test_swap(self, client, db_session, plan):
+        a, b = plan["exams"]
+        change = await edit(
             client,
-            "teacher-transfer",
-            exam_id=sample_exam.id,
-            from_teacher_id=sample_teachers[0].id,
-            to_teacher_id=target.id,
+            "adjustments/teacher-swap",
+            exam_a_id=a["exam_id"],
+            exam_b_id=b["exam_id"],
+            teacher_a_id=team(a)[0],
+            teacher_b_id=team(b)[0],
         )
-        if (
-            resp.status_code == 400
-            and f"场次超限: {limit+1}/{limit}" in resp.json()["detail"]
-        ):
-            pytest.fail("转移一场却累加了两场")
-        success(resp)
-        assert target.current_slots == limit
+        assert change["swapped_exams"] == [a["exam_id"], b["exam_id"]]
+        assert team((await snapshot(client, change["version_id"]))["exams"][1])[0] == team(a)[0]
+        await confirm_undo(client, change, plan)
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=pytest.fail.Exception,
-        reason="撤销更换监考教师未恢复双方场次计数",
-    )
-    async def test_undo_change_teacher(
-        self, client, db_session, sample_teachers, sample_exam
-    ):
-        source, target = sample_teachers[0], sample_teachers[2]
-        success(
-            await post(
-                client,
-                "change-teacher",
-                exam_id=sample_exam.id,
-                old_teacher_id=source.id,
-                new_teacher_id=target.id,
-            )
+    async def test_swap_roles_applies_to_entire_half_day(self, client, db_session, plan):
+        a, b = plan["exams"]
+        source, target = team(a)[0], team(b, "patrol")[0]
+        change = await edit(
+            client,
+            "adjustments/teacher-swap",
+            exam_a_id=a["exam_id"],
+            exam_b_id=b["exam_id"],
+            teacher_a_id=source,
+            teacher_b_id=target,
         )
-        undo = success(await client.post("/api/adjustments/undo-last"))
-        assert undo["undone_action"] == "change_teacher"
-        assert await teachers(db_session, sample_exam.id) == {
-            source.id,
-            sample_teachers[1].id,
-        }
-        counts = source.current_slots, target.current_slots
-        if counts == (0, 1):
-            pytest.fail("撤销后两名教师仍保留更换后的监考场次")
-        assert counts == (1, 0)
+        assert any("监考类型变更" in warning for warning in change["warnings"])
+        changed = await snapshot(client, change["version_id"])
+        assert target in team(changed["exams"][0])
+        assert all(source in team(exam, "patrol") for exam in changed["exams"])
+        assert all(source in patrol["teacher_ids"] for patrol in changed["patrol_teachers"])
+        await confirm_undo(client, change, plan)
 
 
 class TestBatchTransfer:
-    async def test_transfer_and_undo(
-        self, client, db_session, sample_teachers, sample_exam, other_exam
-    ):
-        second = await other_exam(teacher=0)
-        source, target = sample_teachers[0], sample_teachers[2]
-        data = success(
-            await post(
+    async def test_batch_all_and_exact_undo(self, client, db_session, sample_time_slots):
+        plan = await publish(client, db_session, limit=2)
+        source = await substitute(db_session)
+        for revision, exam in enumerate(plan["exams"], 1):
+            previous = await edit(
                 client,
-                "teacher-batch-transfer",
-                from_teacher_id=source.id,
-                to_teacher_id=target.id,
+                "transfer/transfer",
+                revision=revision,
+                exam_id=exam["exam_id"],
+                from_teacher_id=team(exam)[0],
+                to_teacher_id=source,
             )
-        )
-        assert data["transferred_count"] == 2
-        assert set(data["exam_ids"]) == {sample_exam.id, second.id}
-        assert await teachers(db_session, sample_exam.id) == {
-            target.id,
-            sample_teachers[1].id,
-        }
-        assert await teachers(db_session, second.id) == {target.id}
-        assert (source.current_slots, target.current_slots) == (0, 2)
-        undo = success(await client.post("/api/adjustments/undo-last"))
-        assert undo["undone_type"] == "batch_transfer"
-        assert await teachers(db_session, sample_exam.id) == {
-            source.id,
-            sample_teachers[1].id,
-        }
-        assert await teachers(db_session, second.id) == {source.id}
-        assert (source.current_slots, target.current_slots) == (2, 0)
-
-    async def test_insufficient_capacity(
-        self, client, db_session, sample_teachers, sample_exam, other_exam
-    ):
-        await other_exam(teacher=0)
-        target = sample_teachers[2]
-        target.max_slots = 1
-        await db_session.flush()
-        resp = await post(
+        prior = await snapshot(client, previous["version_id"])
+        target = await substitute(db_session)
+        change = await edit(
             client,
-            "teacher-batch-transfer",
-            from_teacher_id=sample_teachers[0].id,
-            to_teacher_id=target.id,
+            "adjustments/teacher-batch-transfer",
+            revision=3,
+            from_teacher_id=source,
+            to_teacher_id=target,
         )
-        assert resp.status_code == 400
-        assert "容量不足" in resp.json()["detail"]
+        assert change["transferred_count"] == 2
+        assert set(change["exam_ids"]) == {e["exam_id"] for e in plan["exams"]}
+        counts = await loads(db_session)
+        assert (counts[source], counts[target]) == (0, 2)
+        await confirm_undo(client, change, prior)
+        counts = await loads(db_session)
+        assert (counts[source], counts[target]) == (2, 0)
 
-    async def test_empty(self, client, sample_teachers):
-        resp = await post(
+    async def test_insufficient_capacity(self, client, db_session, plan):
+        a, b = plan["exams"]
+        reason = await rejected(
             client,
-            "teacher-batch-transfer",
-            from_teacher_id=sample_teachers[0].id,
-            to_teacher_id=sample_teachers[2].id,
+            db_session,
+            "adjustments/teacher-batch-transfer",
+            from_teacher_id=team(a)[0],
+            to_teacher_id=team(b)[0],
         )
-        assert resp.status_code == 400
-        assert "没有监考安排" in resp.json()["detail"]
+        assert "HC-05" in reason
 
-    async def test_conflict(
-        self, client, db_session, sample_teachers, sample_exam, other_exam
-    ):
-        await other_exam(slot=0)
-        await db_session.commit()
-        exam_id = sample_exam.id
-        expected = {sample_teachers[0].id, sample_teachers[1].id}
-        resp = await post(
+    async def test_no_assignments(self, client, db_session, plan):
+        source = await substitute(db_session)
+        detail = await rejected(
             client,
-            "teacher-batch-transfer",
-            from_teacher_id=sample_teachers[0].id,
-            to_teacher_id=sample_teachers[2].id,
+            db_session,
+            "adjustments/teacher-batch-transfer",
+            from_teacher_id=source,
+            to_teacher_id=team(plan["exams"][0])[0],
         )
-        assert resp.status_code == 400
-        assert "时段冲突" in resp.json()["detail"]
-        assert await teachers(db_session, exam_id) == expected
+        assert "没有监考安排" in detail
 
-    async def test_undo_nothing(self, client):
-        resp = await client.post("/api/adjustments/undo-last")
-        assert resp.status_code == 400
-        assert "没有可撤销" in resp.json()["detail"]
+    async def test_conflict(self, client, db_session, sample_time_slots):
+        a, b = (await publish(client, db_session, parallel=True, limit=2))["exams"]
+        reason = await rejected(
+            client,
+            db_session,
+            "transfer/batch",
+            from_teacher_id=team(a)[0],
+            to_teacher_id=team(b)[0],
+        )
+        assert "HC-17" in reason
+
+    async def test_reject_partial_set(self, client, db_session, plan):
+        a, b = plan["exams"]
+        target = await substitute(db_session)
+        reason = await rejected(
+            client,
+            db_session,
+            "transfer/batch",
+            from_teacher_id=team(a)[0],
+            to_teacher_id=target,
+            exam_ids=[a["exam_id"], b["exam_id"]],
+        )
+        assert "全部指定考试" in reason
+        reason = await rejected(
+            client,
+            db_session,
+            "transfer/batch",
+            from_teacher_id=team(a, "patrol")[0],
+            to_teacher_id=target,
+            exam_ids=[a["exam_id"]],
+        )
+        assert "巡考按半天" in reason
 
 
-async def redo_patrol(client, slot_id):
-    try:
-        return await post(client, "redo-patrol", time_slot_id=slot_id)
-    except NameError as error:
-        if error.name == "PatrolTeacher":
-            pytest.fail("重排巡场未导入 PatrolTeacher")
-        raise
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=pytest.fail.Exception,
-    reason="redo_patrol_teachers 引用了未导入的 PatrolTeacher",
-)
 class TestReassignPatrol:
-    async def test_clear_patrol_assignments(
-        self, client, db_session, sample_exam, sample_teachers
+    async def test_no_substitutes_preserves_original_roster(
+        self, client, db_session, sample_time_slots
     ):
-        """当前接口清除旧巡场记录，实际重排由排考引擎执行。"""
-        slot_id, teacher_id = sample_exam.time_slot_id, sample_teachers[2].id
-        db_session.add_all(
-            [
-                PatrolTeacher(time_slot_id=slot_id, teacher_id=teacher_id),
-                ExamTeacher(
-                    exam_id=sample_exam.id,
-                    teacher_id=teacher_id,
-                    role=ExamTeacherRole.PATROL,
-                ),
-            ]
+        full = await publish(client, db_session, teacher_count=6)
+        first = full["exams"][0]
+        redo = await rejected(
+            client, db_session, "adjustments/redo-patrol", time_slot_id=first["time_slot_id"]
         )
-        await db_session.flush()
-        result = success(await redo_patrol(client, slot_id))
-        assert result["time_slot_id"] == slot_id
-        assert await teachers(db_session, sample_exam.id) == {
-            teacher.id for teacher in sample_teachers[:2]
-        }
-        assert (
-            await db_session.scalar(
-                select(PatrolTeacher).where(PatrolTeacher.time_slot_id == slot_id)
-            )
-            is None
+        assert "没有可替换的巡考教师" in redo
+        moved = await rejected(
+            client,
+            db_session,
+            "adjustments/move-exam-time",
+            exam_id=first["exam_id"],
+            new_time_slot_id=await slot(db_session, "T3"),
+        )
+        assert "仅有 0 名" in moved
+
+    async def test_batch_patrol_counts_one_duty_per_half_day(self, client, db_session, plan):
+        source = team(plan["exams"][0], "patrol")[0]
+        target = await substitute(db_session)
+        changed = await edit(client, "transfer/batch", from_teacher_id=source, to_teacher_id=target)
+        assert changed["transferred_count"] == 1
+        assert set(changed["exam_ids"]) == {e["exam_id"] for e in plan["exams"]}
+        actual = set(await db_session.scalars(select(PatrolTeacher.teacher_id)))
+        assert target in actual and source not in actual
+        await confirm_undo(client, changed, plan)
+
+    async def test_redo_patrol_and_undo(self, client, db_session, plan):
+        first = plan["exams"][0]
+        counts = await loads(db_session)
+        change = await edit(client, "adjustments/redo-patrol", time_slot_id=first["time_slot_id"])
+        updated = await snapshot(client, change["version_id"])
+        replacements = change["patrol_teacher_ids"]
+        assert len(set(replacements)) == 2
+        assert set(replacements).isdisjoint(team(first, "patrol"))
+        for exam in updated["exams"]:
+            assert team(exam, "patrol") == replacements
+        assert all(p["teacher_ids"] == replacements for p in updated["patrol_teachers"])
+        assert set(await db_session.scalars(select(PatrolTeacher.teacher_id))) == set(replacements)
+        await confirm_undo(client, change, plan)
+        assert await loads(db_session) == counts
+
+    async def test_invalid_slot(self, client, db_session, plan):
+        await rejected(
+            client, db_session, "adjustments/redo-patrol", status=404, time_slot_id=99999
         )
 
-    async def test_invalid_slot(self, client):
-        resp = await redo_patrol(client, 99999)
-        assert resp.status_code == 404
+    async def test_transfer_patrol_acts_on_whole_duty(self, client, db_session, plan):
+        a, b = plan["exams"]
+        source = team(a, "patrol")[0]
+        target = await substitute(db_session)
+        change = await edit(
+            client,
+            "adjustments/change-teacher",
+            exam_id=a["exam_id"],
+            old_teacher_id=source,
+            new_teacher_id=target,
+            role="patrol",
+        )
+        assert set(change["exam_ids"]) == {a["exam_id"], b["exam_id"]}
+        current = await loads(db_session)
+        assert (current[source], current[target]) == (0, 1)
+        actual = data(
+            await client.get(
+                "/api/adjustments/available-teachers", params={"time_slot_id": b["time_slot_id"]}
+            )
+        )
+        selected = next(t for t in actual["teachers"] if t["id"] == target)
+        assert selected["has_conflict"] is True and selected["current_slots"] == 1
+        assert actual["time_slot"]["slot_code"] == b["slot_code"]
+
+    async def test_locked_exam_prevents_patrol_change_from_other_slot(
+        self, client, db_session, plan
+    ):
+        first, second = plan["exams"]
+        await edit(client, "adjustments/set-lock", exam_id=first["exam_id"], is_locked=True)
+        reason = await rejected(
+            client,
+            db_session,
+            "adjustments/redo-patrol",
+            revision=2,
+            time_slot_id=second["time_slot_id"],
+        )
+        assert "锁定" in reason
+
+
+class TestUndo:
+    async def test_no_change_to_undo(self, client, db_session, plan):
+        await rejected(client, db_session, "adjustments/undo-last")
+
+    async def test_stale_or_wrong_operation_cannot_undo(self, client, db_session, plan):
+        exam = plan["exams"][0]
+        change = await edit(
+            client,
+            "adjustments/change-teacher",
+            exam_id=exam["exam_id"],
+            old_teacher_id=team(exam)[0],
+            new_teacher_id=await substitute(db_session),
+        )
+        undo = f"transfer/undo/{change['operation_id']}"
+        await rejected(client, db_session, undo, revision=1)
+        await rejected(client, db_session, "transfer/undo/99999", revision=2)
+        await rejected(
+            client,
+            db_session,
+            "adjustments/redo-patrol",
+            time_slot_id=exam["time_slot_id"],
+            revision=1,
+        )
+        result = data(await client.post(f"/api/{undo}?expected_revision=2"))
+        assert result["revision"] == 3
+        assert (await snapshot(client, result["version_id"]))["exams"] == plan["exams"]
+        await rejected(client, db_session, undo, revision=3)
+        history = data(
+            await client.get("/api/transfer/history", params={"period_id": result["period_id"]})
+        )
+        assert history["items"][0]["operation_id"] == change["operation_id"]
 
 
 class TestHardConstraints:

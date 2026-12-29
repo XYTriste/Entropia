@@ -29,7 +29,7 @@ from app.models.schedule_version import ScheduleVersion, ScheduleVersionStatus
 from app.models.student import Student
 from app.models.teacher import Teacher
 from app.models.time_slot import TimeSlot
-from app.services.data_guard import BASE_MODELS, guard_delete, guard_template_change
+from app.services.data_guard import BASE_MODELS, guard_delete, guard_template_change, lock_schedule_inputs
 from app.services.export_service import export_excel, export_json, export_sql, export_teacher_stats_excel
 from app.services.import_service import (
     import_classrooms_csv,
@@ -151,9 +151,11 @@ async def exportable_version(
     db: AsyncSession = Depends(get_db),
 ) -> int | None:
     """快照导出尚不能可靠还原分班与监考，避免生成错版或空文件。"""
+    # 阻止导出读取明细途中被另一个请求切换版本。
+    await lock_schedule_inputs(db)
     if version_id is None:
         return None
-    version = await db.get(ScheduleVersion, version_id)
+    version = await db.get(ScheduleVersion, version_id, populate_existing=True)
     if version is None:
         raise HTTPException(404, "指定版本不存在。")
     if version.status != ScheduleVersionStatus.PUBLISHED:

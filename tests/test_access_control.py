@@ -63,6 +63,8 @@ async def test_non_admin_cannot_clear_publish_delete_or_read_audit(
         ("POST", "/api/import-export/init-time-slots"),
         ("POST", "/api/scheduler/apply/1"),
         ("POST", "/api/scheduler/rollback/1"),
+        ("POST", "/api/adjustments/move-exam-time"),
+        ("POST", "/api/transfer/batch"),
         ("DELETE", "/api/scheduler/versions/1"),
         ("DELETE", "/api/majors/1"),
         ("GET", "/api/audit-logs/"),

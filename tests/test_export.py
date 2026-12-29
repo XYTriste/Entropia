@@ -250,11 +250,6 @@ class TestExcelExport:
             assert row[7] == row[8] == 1
             assert row[8:].count(1) == 1
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=pytest.fail.Exception,
-        reason="统计矩阵按星期和节次去重，漏掉下一周同节次",
-    )
     async def test_same_weekday_in_two_weeks(self, db_session, published_schedule):
         exam = Exam(
             course=Course(name="操作系统"),
@@ -272,8 +267,7 @@ class TestExcelExport:
         dates, _, first_teacher, _ = sheet.values
         assert first_teacher[3] == "陈老师"
         assert first_teacher[7] == 2
-        if "2026-06-08" not in dates and first_teacher[8:].count(1) == 1:
-            pytest.fail("两个周一的总场次为 2，明细却只有第一周")
+        assert "2026-06-08" in dates
         for day in ("2026-06-01", "2026-06-08"):
             assert first_teacher[dates.index(day)] == 1
         assert first_teacher[8:].count(1) == 2

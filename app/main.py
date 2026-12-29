@@ -15,7 +15,7 @@ from app.access import (
     BusinessRouter,
     Identity,
     authorize,
-    pause_adjustments,
+    require_managed_schedule,
     protect_current_schedule,
 )
 from app.config import get_settings
@@ -99,7 +99,7 @@ async def root() -> dict:
 # ============================================================
 
 api = BusinessRouter(
-    dependencies=[Depends(authorize), Depends(pause_adjustments), Depends(protect_current_schedule)]
+    dependencies=[Depends(authorize), Depends(require_managed_schedule), Depends(protect_current_schedule)]
 )
 
 

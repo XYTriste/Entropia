@@ -51,7 +51,8 @@ import {
   useDeleteStudent,
 } from '@/hooks/useStudents';
 import { useMajors, useCreateMajor, useUpdateMajor, useDeleteMajor } from '@/hooks/useMajors';
-import { useTimeSlots, useCreateTimeSlot, useUpdateTimeSlot, useDeleteTimeSlot, useGenerateTimeSlots } from '@/hooks/useTimeSlots';
+import { useTimeSlots, useCreateTimeSlot, useUpdateTimeSlot, useDeleteTimeSlot, usePeriodSelection } from '@/hooks/useTimeSlots';
+import PeriodPicker from '@/components/PeriodPicker';
 
 // ── Mock 数据（仅详情弹窗仍使用，后续可替换为真实 API）─────────────
 import {
@@ -320,8 +321,6 @@ export default function BaseDataView() {
   const [showDetailDialog, setShowDetailDialog] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [editItem, setEditItem] = useState<Record<string, unknown> | null>(null);
-  const [generateStartDate, setGenerateStartDate] = useState('');
-  const [generateWeeks, setGenerateWeeks] = useState(1);
 
   const current = tabStates[activeTab];
 
@@ -375,11 +374,11 @@ export default function BaseDataView() {
   const deleteMajor = useDeleteMajor();
 
   // time-slots（不分页，无搜索）
-  const timeSlotsQuery = useTimeSlots();
+  const calendar = usePeriodSelection();
+  const timeSlotsQuery = useTimeSlots(calendar.period?.id, !calendar.isLoading && !calendar.error && (!calendar.periods.length || !!calendar.period));
   const createTimeSlot = useCreateTimeSlot();
   const updateTimeSlot = useUpdateTimeSlot();
   const deleteTimeSlot = useDeleteTimeSlot();
-  const generateTimeSlots = useGenerateTimeSlots();
   const fillTemplates = useMutation({
     mutationFn: async () => {
       const { data } = await apiClient.post<{ message: string }>('/import-export/init-time-slots');
@@ -470,6 +469,10 @@ export default function BaseDataView() {
   };
 
   const handleRefresh = () => {
+    if (activeTab === 'time-slots') {
+      calendar.refetch();
+      if (calendar.periods.length && !calendar.period) return;
+    }
     currentQuery.refetch();
   };
 
@@ -622,7 +625,7 @@ export default function BaseDataView() {
           >
             <Eye size={14} className="text-[#8C959F] dark:text-[#8B949E] group-hover/btn:text-[#6395C3] transition-colors" />
           </button>
-          {isAdmin && (activeTab !== 'time-slots' || Boolean(item.examDate)) && <button
+          {isAdmin && activeTab !== 'time-slots' && <button
             onClick={() => { setEditItem(item); setShowDeleteConfirm(true); }}
             className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-[#C27A63]/10 transition-colors group/btn"
             title="删除"
@@ -786,58 +789,14 @@ export default function BaseDataView() {
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {!canWrite ? <span className="text-sm">只读</span> : activeTab === 'time-slots' ? (
-                  <>
-                  {isAdmin && (
+                  isAdmin && (
                     <button type="button" className="text-sm text-[#D4A373]"
-                      disabled={fillTemplates.isPending || generateTimeSlots.isPending}
+                      disabled={fillTemplates.isPending}
                       title="保留已有时段，只补齐缺失的标准模板"
                       onClick={() => fillTemplates.mutate()}>
                       补齐时段模板
                     </button>
-                  )}
-                    <input
-                      type="date"
-                      value={generateStartDate}
-                      onChange={(e) => setGenerateStartDate(e.target.value)}
-                      className="form-input-glass rounded-xl text-sm px-3 py-2"
-                      title="考试起始日期（必须是周一）"
-                    />
-                    <select
-                      value={generateWeeks}
-                      onChange={(e) => setGenerateWeeks(Number(e.target.value))}
-                      className="form-input-glass rounded-xl text-sm px-3 py-2"
-                    >
-                      <option value={1}>1 周</option>
-                      <option value={2}>2 周</option>
-                      <option value={3}>3 周</option>
-                      <option value={4}>4 周</option>
-                    </select>
-                    <button
-                      onClick={() => {
-                        if (!generateStartDate) {
-                          alert('请先选择考试起始日期');
-                          return;
-                        }
-                        const d = new Date(generateStartDate);
-                        if (d.getUTCDay() !== 1) {
-                          alert('考试起始日期必须是周一');
-                          return;
-                        }
-                        generateTimeSlots.mutate(
-                          { startDate: generateStartDate, weeks: generateWeeks },
-                          {
-                            onSuccess: () => toast.success('考试时段已生成或复用。'),
-                            onError: err => toast.error(requestError(err, '无法生成考试时段。')),
-                          }
-                        );
-                      }}
-                      disabled={fillTemplates.isPending || generateTimeSlots.isPending}
-                      className="btn-amber flex items-center gap-2 text-sm disabled:opacity-50"
-                    >
-                      <Plus size={14} />
-                      {generateTimeSlots.isPending ? '生成中...' : '生成或复用时段'}
-                    </button>
-                  </>
+                  )
                 ) : (
                   <button
                     onClick={() => {
@@ -864,8 +823,10 @@ export default function BaseDataView() {
               </div>
             </div>
 
-            {activeTab === 'time-slots' && canWrite && (
-              <p className="text-sm px-4 py-2">相同参数复用原日历，已有日期、周数或模板不一致时会拒绝覆盖。</p>
+            {activeTab === 'time-slots' && (
+              <div className="px-4 py-3">
+                <PeriodPicker selection={calendar} disabled={fillTemplates.isPending} />
+              </div>
             )}
 
             {/* Toolbar */}

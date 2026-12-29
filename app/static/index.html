@@ -477,6 +477,10 @@
                 <div class="sub-tab" data-type="majors"><i class="fas fa-graduation-cap mr-1"></i>专业</div>
                 <div class="sub-tab" data-type="timeSlots"><i class="fas fa-clock mr-1"></i>时段</div>
             </div>
+            <div id="slotPeriodControl" class="mb-3" hidden>
+                <label class="form-label" for="slotPeriodSelect">考试批次</label>
+                <select class="form-select" id="slotPeriodSelect" onchange="App.handlers.goToBaseDataPage(1)"></select>
+            </div>
             <!-- Toolbar -->
             <div class="flex items-center justify-between mb-3">
                 <div class="flex items-center gap-2">
@@ -498,7 +502,7 @@
                         <option value="20" selected>20</option>
                         <option value="50">50</option>
                     </select>
-                    <button class="btn btn-success btn-sm" onclick="App.handlers.openAddModal()">
+                    <button class="btn btn-success btn-sm" id="btnAddBaseRecord" onclick="App.handlers.openAddModal()">
                         <i class="fas fa-plus"></i> 新增
                     </button>
                 </div>
@@ -533,6 +537,22 @@
                         </div>
                         <div class="card-body">
                             <div class="form-group">
+                                <label class="form-label" for="schedulerPeriodSelect">考试批次</label>
+                                <select class="form-select" id="schedulerPeriodSelect" onchange="App.handlers.choosePeriod()"></select>
+                                <div id="schedulerPeriodSetup" class="mt-2 space-y-2" hidden>
+                                    <label class="form-label" for="periodStart">起始周一</label>
+                                    <input id="periodStart" class="form-input" type="date">
+                                    <label class="form-label" for="periodWeeks">考试周数</label>
+                                    <select id="periodWeeks" class="form-select">
+                                        <option value="1">1 周</option><option value="2">2 周</option>
+                                        <option value="3">3 周</option><option value="4">4 周</option>
+                                    </select>
+                                    <button type="button" id="btnGeneratePeriod" class="btn btn-secondary btn-sm" onclick="App.handlers.generatePeriod()">生成批次</button>
+                                    <p class="text-xs text-gray-500">新批次不能与已有日期重叠，不会覆盖原有考表。</p>
+                                </div>
+                                <p id="periodSummary" class="text-xs text-gray-500 mt-2" aria-live="polite"></p>
+                            </div>
+                            <div class="form-group">
                                 <label class="form-label">排考策略</label>
                                 <select class="form-select" id="schedulerStrategy">
                                     <option value="full">全部已选课程</option>
@@ -553,7 +573,7 @@
                                     </label>
                                 </div>
                             </div>
-                            <p class="text-xs text-gray-500 mb-3">本次只生成所选范围的草稿并执行独立校验，暂不发布。</p>
+                            <p class="text-xs text-gray-500 mb-3">自动排考只生成草稿。局部排考默认只供预览。同批次已有生效版本时，可保留其他课程和已锁定的考试，形成完整派生版本。</p>
                             <div class="form-group">
                                 <label class="form-label">流动监考分组规则</label>
                                 <div class="text-xs text-gray-500 bg-gray-50 rounded p-2 space-y-1">
@@ -672,7 +692,7 @@
             <h1 class="text-xl font-bold text-gray-800 mb-4">排考结果</h1>
             <div class="card mb-5">
                 <div class="card-body">
-                    <label class="form-label" for="resultVersionSelect">按版本查看草稿生成时的独立校验</label>
+                    <label class="form-label" for="resultVersionSelect">版本详情、校验及正式考表切换</label>
                     <select class="form-select" id="resultVersionSelect" onchange="App.handlers.switchVersion()">
                         <option value="">请选择排考版本</option>
                     </select>
@@ -680,7 +700,7 @@
                 </div>
             </div>
             <div class="flex items-center justify-between mb-5">
-                <h2 class="text-lg font-bold text-gray-800">现行考表 · 未校验</h2>
+                <h2 class="text-lg font-bold text-gray-800" id="officialVersion">现行考表</h2>
                 <div class="flex items-center gap-2">
                     <button class="btn btn-success btn-sm" onclick="App.handlers.exportExcel()">
                         <i class="fas fa-file-excel"></i> 导出现行考表
@@ -1183,6 +1203,6 @@
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/styles/github.min.css">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
 
-    <script src="/static/js/app.js?v=69"></script>
+    <script src="/static/js/app.js?v=70"></script>
 </body>
 </html>

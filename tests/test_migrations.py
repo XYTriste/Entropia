@@ -2,7 +2,7 @@
 
 import json
 import os
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from io import StringIO
 from uuid import uuid4
 
@@ -12,8 +12,14 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 
-from app.models import Base, ScheduleConfig, TimeSlot
-from scripts.init_db import AB_REVISION, DATE_REVISION, initialize, migration_config
+from app.models import Base, ExamPeriod, ScheduleConfig, ScheduleVersion, TimeSlot
+from scripts.init_db import (
+    AB_REVISION,
+    DATE_REVISION,
+    PERIOD_REVISION,
+    initialize,
+    migration_config,
+)
 
 
 @pytest.fixture
@@ -55,7 +61,7 @@ def test_upgrade_from_empty_database_and_rebuild(migration_db):
     assert not sa.inspect(db).get_table_names()
     config = migration_config(db)
     command.upgrade(config, "head")
-    assert MigrationContext.configure(db).get_current_heads() == (AB_REVISION,)
+    assert MigrationContext.configure(db).get_current_heads() == (PERIOD_REVISION,)
     assert compare_metadata(MigrationContext.configure(db), Base.metadata) == []
     # 限此事务内刚创建的空测试结构，检查 PostgreSQL 特有的枚举可重新创建。
     command.downgrade(config, "base")
@@ -96,7 +102,7 @@ def test_upgrade_preserves_old_config_and_dated_slots(migration_db, has_revision
 
     initialize(db, adopt=None if has_revision else DATE_REVISION)
     initialize(db)
-    assert MigrationContext.configure(db).get_current_heads() == (AB_REVISION,)
+    assert MigrationContext.configure(db).get_current_heads() == (PERIOD_REVISION,)
     row = db.execute(sa.select(ScheduleConfig.__table__)).mappings().one()
     assert (row["max_days"], row["exam_weeks"], row["patrol_teacher_count_per_slot_pair"]) == (
         5,
@@ -114,6 +120,8 @@ def test_upgrade_preserves_old_config_and_dated_slots(migration_db, has_revision
     assert [(s["exam_date"], s["start_time"]) for s in slots if s["exam_date"]] == [
         (date(2026, 6, 1), "09:00")
     ]
+    assert all(s["period_id"] is None for s in slots)
+    assert db.scalar(sa.select(ExamPeriod.id)) is None
 
 
 def seed_published_schedule(db):
@@ -161,9 +169,24 @@ def published_rows(db):
     """比对升级前后考务数据，排除会新增字段的配置和新补的空白时段。"""
     result = {}
     for table in Base.metadata.sorted_tables:
-        if table.name == "schedule_configs":
+        if table.name in ("schedule_configs", "exam_periods"):
             continue
-        query = table.select().order_by(table.c.id)
+        if table.name == "schedule_versions":
+            columns = [
+                table.c[name]
+                for name in (
+                    "id",
+                    "created_at",
+                    "updated_at",
+                    "version_no",
+                    "status",
+                    "description",
+                    "data_snapshot",
+                )
+            ]
+        else:
+            columns = [c for c in table.c if c.name != "period_id"]
+        query = sa.select(*columns).order_by(table.c.id)
         if table.name == "time_slots":
             query = query.where(
                 sa.or_(table.c.exam_date.is_not(None), table.c.start_time == "09:15")
@@ -187,14 +210,107 @@ def test_upgrade_preserves_published_schedule_and_custom_template(migration_db):
 def test_adopt_current_create_all_only_after_explicit_match(migration_db):
     db = migration_db
     Base.metadata.create_all(db)
-    assert AB_REVISION in initialize(db, check=True)
+    assert PERIOD_REVISION in initialize(db, check=True)
     with pytest.raises(RuntimeError, match="无版本旧库"):
         initialize(db)
     assert "alembic_version" not in sa.inspect(db).get_table_names()
-    initialize(db, adopt=AB_REVISION)
-    assert MigrationContext.configure(db).get_current_heads() == (AB_REVISION,)
+    initialize(db, adopt=PERIOD_REVISION)
+    assert MigrationContext.configure(db).get_current_heads() == (PERIOD_REVISION,)
     with pytest.raises(RuntimeError, match="重复接管"):
         initialize(db, adopt=AB_REVISION)
+
+
+def calendar_rows(weeks=2):
+    hours = [("09:00", "10:30"), ("10:40", "12:10"), ("14:00", "15:30"), ("15:40", "17:10")]
+    return [
+        dict(
+            exam_date=date(2026, 6, 1) + timedelta(weeks=week, days=day),
+            day_of_week=day + 1,
+            slot_code=f"T{n}",
+            start_time=start,
+            end_time=end,
+            is_continuous=n in (1, 3),
+        )
+        for week in range(weeks)
+        for day in range(5)
+        for n, (start, end) in enumerate(hours, 1)
+    ]
+
+
+@pytest.mark.parametrize("has_revision", [True, False])
+def test_bind_complete_calendar_without_trusting_old_published_version(migration_db, has_revision):
+    db = migration_db
+    command.upgrade(migration_config(db), AB_REVISION)
+    seed_published_schedule(db)
+    db.execute(sa.insert(TimeSlot), calendar_rows()[1:])  # 首日 T1 已被旧考试引用。
+    before = published_rows(db)
+    if not has_revision:
+        db.exec_driver_sql("DROP TABLE alembic_version")
+        assert AB_REVISION in initialize(db, check=True)
+        assert "exam_periods" not in sa.inspect(db).get_table_names()
+        with pytest.raises(RuntimeError, match="无版本旧库"):
+            initialize(db, adopt=PERIOD_REVISION)
+    initialize(db, adopt=None if has_revision else AB_REVISION)
+    initialize(db)
+    assert published_rows(db) == before
+    assert compare_metadata(MigrationContext.configure(db), Base.metadata) == []
+    period = db.execute(sa.select(ExamPeriod.__table__)).mappings().one()
+    assert (period.start_date, period.weeks, period.active_version_id, period.revision) == (
+        date(2026, 6, 1),
+        2,
+        None,
+        0,
+    )
+    slots = db.execute(sa.select(TimeSlot.exam_date, TimeSlot.period_id)).all()
+    assert len(slots) == 60
+    assert all(pid == (period.id if day else None) for day, pid in slots)
+    version = db.execute(sa.select(ScheduleVersion.__table__)).mappings().one()
+    assert all(
+        version[key] is None
+        for key in (
+            "period_id",
+            "parent_version_id",
+            "base_revision",
+            "operator",
+            "reason",
+            "kind",
+            "inputs_snapshot",
+        )
+    )
+
+
+@pytest.mark.parametrize("problem", ["missing", "duplicate", "wrong_weekday", "gap", "overlap"])
+def test_ambiguous_calendar_is_not_automatically_bound(migration_db, problem):
+    db = migration_db
+    command.upgrade(migration_config(db), AB_REVISION)
+    slots = calendar_rows()
+    if problem == "missing":
+        slots.pop()
+    elif problem == "duplicate":
+        slots[1]["slot_code"] = "T1"
+    elif problem == "wrong_weekday":
+        slots[0]["day_of_week"] = 2
+    elif problem == "gap":
+        for slot in slots[20:]:
+            slot["exam_date"] += timedelta(weeks=1)
+    else:
+        slots[1]["start_time"] = "10:15"
+    db.execute(sa.insert(TimeSlot), slots)
+    initialize(db)
+    assert db.scalar(sa.select(ExamPeriod.id)) is None
+    assert db.scalar(sa.select(sa.func.count(TimeSlot.period_id))) == 0
+    assert db.scalar(sa.select(sa.func.count(TimeSlot.exam_date))) == len(slots)
+
+
+def test_adopt_rejects_partial_period_schema(migration_db):
+    db = migration_db
+    command.upgrade(migration_config(db), AB_REVISION)
+    db.exec_driver_sql("DROP TABLE alembic_version")
+    db.exec_driver_sql("ALTER TABLE time_slots ADD COLUMN period_id INTEGER")
+    with pytest.raises(RuntimeError, match="部分升级"):
+        initialize(db, adopt=AB_REVISION)
+    assert "exam_periods" not in sa.inspect(db).get_table_names()
+    assert "alembic_version" not in sa.inspect(db).get_table_names()
 
 
 def test_reject_partial_schema_without_modifying_it(migration_db):

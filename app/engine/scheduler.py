@@ -11,6 +11,7 @@ from .models import (
     ClassroomResult,
     ConflictReport,
     Course,
+    Exam,
     ExamResult,
     SchedulingResult,
     Teacher,
@@ -67,6 +68,7 @@ class SchedulingEngine:
         existing_schedule: dict | None = None,
         exam_start_date: date | None = None,
         exam_weeks: int = 1,
+        retained_exams: list[Exam] | None = None,
     ) -> SchedulingResult:
         """本次范围内生成草稿。最终明细是校验与摘要共同使用的唯一结果。"""
         start = monotonic()
@@ -98,7 +100,7 @@ class SchedulingEngine:
                 )
             ]
         else:
-            exams, issues = planner.plan(courses)
+            exams, issues = planner.plan(courses, retained_exams)
         patrols, errors = assign_staff(
             exams=exams,
             teachers=sorted(teachers, key=lambda t: t.id),

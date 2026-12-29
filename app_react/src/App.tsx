@@ -23,7 +23,6 @@ function ReadOnly({ message }: { message: string }) {
 function App() {
   const { isAdmin, canWrite } = useAccess();
   const restricted = <ReadOnly message="当前账号没有访问此功能的权限。" />;
-  const frozen = <ReadOnly message="现行考表尚未通过独立校验，手动微调、教师调剂和撤销操作均已暂停。" />;
   return (
     <Routes>
       <Route element={<Layout />}>
@@ -32,8 +31,8 @@ function App() {
         <Route path="/base-data" element={<BaseDataView />} />
         <Route path="/scheduler" element={canWrite ? <SchedulerView /> : restricted} />
         <Route path="/results" element={<ResultsView />} />
-        <Route path="/adjustments" element={frozen} />
-        <Route path="/transfer" element={frozen} />
+        <Route path="/adjustments" element={isAdmin ? <Navigate to="/results?edit=adjust" replace /> : restricted} />
+        <Route path="/transfer" element={isAdmin ? <Navigate to="/results?edit=transfer" replace /> : restricted} />
         <Route path="/import-export" element={<ImportExportView />} />
         <Route path="/audit-logs" element={isAdmin ? <AuditLogsView /> : restricted} />
       </Route>

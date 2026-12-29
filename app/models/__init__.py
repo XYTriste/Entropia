@@ -13,6 +13,7 @@ from app.models.course_class import CourseClass
 from app.models.exam import Exam
 from app.models.exam_classroom import ExamClassroom
 from app.models.exam_classroom_class import ExamClassroomClass
+from app.models.exam_period import ExamPeriod
 from app.models.exam_teacher import ExamTeacher
 from app.models.major import Major
 from app.models.patrol_teacher import PatrolTeacher
@@ -35,6 +36,7 @@ __all__ = [
     "Exam",
     "ExamClassroom",
     "ExamClassroomClass",
+    "ExamPeriod",
     "ExamTeacher",
     "PatrolTeacher",
     "ScheduleConfig",

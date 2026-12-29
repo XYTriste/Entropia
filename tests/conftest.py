@@ -29,10 +29,8 @@ for settings_class in (Settings, AISettings):
     settings_class.model_config["env_file"] = None
 
 from app.main import app
-from app.access import pause_adjustments
 from app.config import get_settings
 from scripts.create_account import issue_account
-from app.services import adjustment_service, teacher_transfer
 from app.database import get_db
 from app.models import (
     Teacher,
@@ -94,9 +92,7 @@ TIME_SLOTS = [
 
 @pytest.fixture(autouse=True)
 def isolate_runtime_state(monkeypatch):
-    """隔离内存撤销记录、任务和调试日志，避免污染下一用例与本地日志。"""
-    monkeypatch.setattr(adjustment_service, "_global_undo_stack", adjustment_service.UndoStack())
-    monkeypatch.setattr(teacher_transfer, "_transfer_history", [])
+    """隔离排考任务和调试日志，避免污染下一用例与本地日志。"""
     monkeypatch.setattr("app.routers.scheduler._scheduler_jobs", {})
     monkeypatch.setattr("app.engine.scheduler_logger.log_exam_allocation", lambda *a, **kw: None)
 
@@ -126,15 +122,6 @@ async def db_session(engine) -> AsyncGenerator[AsyncSession, None]:
 
 
 @pytest.fixture
-def legacy_adjustment_routes(monkeypatch):
-    """仅在旧业务回归中隔离临时暂停策略，避免遗失尚未修复的缺陷用例。"""
-    async def legacy_routes():
-        return None
-
-    monkeypatch.setitem(app.dependency_overrides, pause_adjustments, legacy_routes)
-
-
-@pytest.fixture
 def access_codes(monkeypatch):
     accounts = {}
     codes = {}
@@ -159,7 +146,6 @@ async def client(db_session, monkeypatch, access_codes) -> AsyncGenerator[AsyncC
             raise
 
     monkeypatch.setitem(app.dependency_overrides, get_db, override_get_db)
-    monkeypatch.setattr("app.routers.kpi.AsyncSessionLocal", async_sessionmaker(db_session.bind))
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test", auth=access_codes["admin"]
     ) as ac:
@@ -305,6 +291,27 @@ async def sample_courses(db_session, sample_time_slots) -> List[Course]:
     db_session.add_all(courses)
     await db_session.flush()
     return courses
+
+
+@pytest.fixture
+async def full_inputs(
+    client,
+    db_session,
+    sample_classes,
+    sample_classrooms,
+    sample_teachers,
+    sample_time_slots,
+):
+    course = Course(name="新课", course_type=CourseType.MAJOR)
+    db_session.add(course)
+    await db_session.flush()
+    group = sample_classes[0]
+    db_session.add(CourseClass(course_id=course.id, class_id=group.id, grade=group.grade))
+    await db_session.commit()
+    generated = await client.post(
+        "/api/time-slots/generate", json={"start_date": "2026-06-01", "weeks": 1}
+    )
+    assert generated.status_code == 200, generated.text
 
 
 @pytest_asyncio.fixture(scope="function")

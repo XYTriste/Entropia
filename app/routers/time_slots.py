@@ -11,16 +11,19 @@ from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.access import Identity, authorize
 from app.crud import time_slot as time_slot_crud
 from app.database import get_db
+from app.models.exam_period import ExamPeriod
 from app.models.time_slot import TimeSlot
 from app.schemas.time_slot import TimeSlotResponse
 from app.services.data_guard import guard_no_schedule, lock_schedule_inputs
+from app.services.exam_periods import resolve_period
 from app.services.time_slot_templates import TEMPLATE_KEYS
 
 router = APIRouter()
@@ -28,15 +31,46 @@ router = APIRouter()
 DAY_NAMES = {1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五"}
 
 
+@router.get("/periods", response_model=dict)
+async def list_periods(db: AsyncSession = Depends(get_db)) -> dict:
+    """按日期列出所有考试批次，包括尚无生效版本的批次。"""
+    periods = await db.scalars(select(ExamPeriod).order_by(ExamPeriod.start_date, ExamPeriod.id))
+    items = [
+        {
+            "id": period.id,
+            "start_date": period.start_date,
+            "weeks": period.weeks,
+            "active_version_id": period.active_version_id,
+            "revision": period.revision,
+        }
+        for period in periods
+    ]
+    return {"code": 0, "message": "success", "data": {"total": len(items), "items": items}}
+
+
+def _in_period(period: ExamPeriod | None):
+    # 尚无批次时保留旧日历的只读视图，已有批次则只附带周模板。
+    if period is None:
+        return TimeSlot.period_id.is_(None)
+    template = TimeSlot.exam_date.is_(None) & TimeSlot.period_id.is_(None)
+    return or_(template, TimeSlot.period_id == period.id)
+
+
 @router.get("/", response_model=dict)
 async def list_time_slots(
     db: AsyncSession = Depends(get_db),
     day_of_week: int | None = Query(None, ge=1, le=5, description="按星期过滤"),
+    period_id: int | None = Query(None, description="考试批次"),
 ) -> dict:
     """获取时段列表 (含占用状态)"""
-    query = select(TimeSlot).options(
-        selectinload(TimeSlot.exams),
-        selectinload(TimeSlot.patrol_teachers),
+    period = await resolve_period(db, period_id)
+    query = (
+        select(TimeSlot)
+        .where(_in_period(period))
+        .options(
+            selectinload(TimeSlot.exams),
+            selectinload(TimeSlot.patrol_teachers),
+        )
     )
 
     if day_of_week:
@@ -59,7 +93,11 @@ async def list_time_slots(
     return {
         "code": 0,
         "message": "success",
-        "data": {"total": len(data_items), "items": data_items},
+        "data": {
+            "period_id": period.id if period else None,
+            "total": len(data_items),
+            "items": data_items,
+        },
     }
 
 
@@ -68,6 +106,7 @@ class TimeSlotGenerateRequest(BaseModel):
 
     start_date: date = Field(..., description="考试起始日期 (必须是周一)")
     weeks: int = Field(1, ge=1, le=4, description="考试周数 (1-4)")
+    new_period: bool = Field(False, description="管理员显式另建日期不重叠的批次")
 
 
 def _slot_key(slot: TimeSlot | Row) -> tuple:
@@ -85,8 +124,11 @@ def _slot_key(slot: TimeSlot | Row) -> tuple:
 async def generate_time_slots(
     req: TimeSlotGenerateRequest,
     db: AsyncSession = Depends(get_db),
+    actor: Identity = Depends(authorize),
 ) -> dict:
-    """首次生成日期时段。完全相同的请求复用原记录，禁止覆盖已有日历。"""
+    """复用完全一致的日历。管理员可显式另建批次，不能覆盖已有日历。"""
+    if req.new_period and actor.role != "admin":
+        raise HTTPException(status_code=403, detail="仅管理员可以另建考试批次。")
     if req.start_date.weekday() != 0:
         raise HTTPException(status_code=400, detail="考试起始日期必须是周一")
     if req.start_date > date.max - timedelta(weeks=req.weeks - 1, days=4):
@@ -100,6 +142,7 @@ async def generate_time_slots(
     templates = (await db.execute(slots.where(TimeSlot.exam_date.is_(None)))).all()
     if (
         len(templates) != len(TEMPLATE_KEYS)
+        or any(slot.period_id is not None for slot in templates)
         or {(slot.day_of_week, slot.slot_code) for slot in templates} != TEMPLATE_KEYS
     ):
         raise HTTPException(status_code=409, detail="需要周一至周五各 T1–T4 共 20 条唯一时段模板。")
@@ -116,20 +159,42 @@ async def generate_time_slots(
         for week in range(req.weeks)
         for template in templates
     ]
-    dated = slots.where(TimeSlot.exam_date.is_not(None))
-    generated = (await db.execute(dated)).all()
-    if generated:
-        if [_slot_key(slot) for slot in generated] != [_slot_key(slot) for slot in expected]:
+    periods = (await db.scalars(select(ExamPeriod))).all()
+    period = next((p for p in periods if p.start_date == req.start_date), None)
+    if period is not None:
+        generated = (await db.execute(slots.where(TimeSlot.period_id == period.id))).all()
+        if period.weeks != req.weeks or [_slot_key(s) for s in generated] != [
+            _slot_key(s) for s in expected
+        ]:
             raise HTTPException(
                 status_code=409,
                 detail="已有日期时段与请求不一致，不能覆盖。请核对现有日期、周数和模板。",
             )
         action = "复用"
     else:
-        await guard_no_schedule(db)
+        dated = select(TimeSlot.id).where(TimeSlot.exam_date.is_not(None))
+        if not req.new_period:
+            if periods or await db.scalar(select(dated.exists())):
+                raise HTTPException(
+                    status_code=409, detail="已有日期时段，不能覆盖。请管理员另建批次。"
+                )
+            await guard_no_schedule(db)
+        else:
+            last_day = req.start_date + timedelta(weeks=req.weeks - 1, days=4)
+            overlap = dated.where(TimeSlot.exam_date.between(req.start_date, last_day))
+            if any(
+                p.start_date <= last_day and (req.start_date - p.start_date).days < p.weeks * 7
+                for p in periods
+            ) or await db.scalar(select(overlap.exists())):
+                raise HTTPException(status_code=409, detail="新批次与已有考试日期重叠，不能生成。")
+        period = ExamPeriod(start_date=req.start_date, weeks=req.weeks)
+        db.add(period)
+        await db.flush()
+        for slot in expected:
+            slot.period_id = period.id
         db.add_all(expected)
         await db.flush()
-        generated = (await db.execute(dated)).all()
+        generated = (await db.execute(slots.where(TimeSlot.period_id == period.id))).all()
         action = "生成"
 
     data_items = []
@@ -142,7 +207,7 @@ async def generate_time_slots(
     return {
         "code": 0,
         "message": f"成功{action} {len(data_items)} 个考试时段（{req.weeks} 周）",
-        "data": {"total": len(data_items), "items": data_items},
+        "data": {"period_id": period.id, "total": len(data_items), "items": data_items},
     }
 
 
@@ -151,7 +216,7 @@ async def delete_time_slot(
     time_slot_id: int,
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """删除时段（仅允许删除有 exam_date 的生成记录，模板记录不可删除）"""
+    """时段不可单删，保留旧接口并返回受保护原因。"""
     await time_slot_crud.delete(db, id=time_slot_id)
     return {"code": 0, "message": "删除成功"}
 
@@ -159,10 +224,13 @@ async def delete_time_slot(
 @router.get("/overview", response_model=dict)
 async def get_time_slot_overview(
     db: AsyncSession = Depends(get_db),
+    period_id: int | None = Query(None, description="考试批次"),
 ) -> dict:
     """获取时段总览矩阵 (日期 x 时段)"""
+    period = await resolve_period(db, period_id)
     result = await db.execute(
         select(TimeSlot)
+        .where(_in_period(period))
         .options(selectinload(TimeSlot.exams))
         .order_by(TimeSlot.exam_date, TimeSlot.day_of_week, TimeSlot.slot_code)
     )
@@ -188,4 +256,8 @@ async def get_time_slot_overview(
             "date_label": slot.exam_date.strftime("%m-%d"),
         }
 
-    return {"code": 0, "message": "success", "data": {"matrix": matrix}}
+    return {
+        "code": 0,
+        "message": "success",
+        "data": {"period_id": period.id if period else None, "matrix": matrix},
+    }

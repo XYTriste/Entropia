@@ -152,6 +152,8 @@ class Exam:
     classroom_assignments: list[ExamClassroom] = field(default_factory=list)
     teacher_assignments: list[ExamTeacher] = field(default_factory=list)
     time_slot: TimeSlot | None = None
+    is_locked: bool = False
+    preserved: bool = False  # 本次从父版本原样保留，固定岗和巡考也不可重排
 
 
 # ============================================================

@@ -11,7 +11,7 @@
 from datetime import date
 from typing import TYPE_CHECKING, List, Optional
 
-from sqlalchemy import Boolean, Date, ForeignKey, Integer, String, Time
+from sqlalchemy import Boolean, Date, ForeignKey, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base
@@ -25,7 +25,15 @@ class TimeSlot(Base):
     """时段实体"""
 
     __tablename__ = "time_slots"
-    __table_args__ = {"comment": "时段表"}
+    __table_args__ = (
+        Index("ix_time_slots_period_date_code", "period_id", "exam_date", "slot_code", unique=True),
+        {"comment": "时段表"},
+    )
+
+    # 模板和无法安全识别批次的旧记录留空。
+    period_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("exam_periods.id", name="fk_time_slots_period_id")
+    )
 
     # 星期几 (1=周一, ..., 5=周五)
     day_of_week: Mapped[int] = mapped_column(

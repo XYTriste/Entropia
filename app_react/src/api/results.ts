@@ -6,7 +6,9 @@
 
 import apiClient from './client';
 import type { ApiResponse } from './types';
-import { readDraftReview, type ReviewSource, type ValidationFields } from './validation';
+import { readDraftReview, type ReviewSource } from './validation';
+import type { VersionAction, VersionState } from './versionPolicy';
+import { changeSummary, readManagedExams, type ManagedExam, type RecordedChange } from './officialChanges';
 
 // ============================================================
 // 总览矩阵
@@ -253,7 +255,7 @@ export async function getTeacherDayDistribution(versionId?: number | null): Prom
 // 排考版本
 // ============================================================
 
-export interface ScheduleVersion extends Omit<ValidationFields, 'validation'> {
+export interface ScheduleVersion extends VersionState {
   id: number;
   version_no: string;
   status: string;
@@ -263,16 +265,39 @@ export interface ScheduleVersion extends Omit<ValidationFields, 'validation'> {
 }
 
 export async function getDraftReview(versionId: number) {
-  const { data } = await apiClient.get<ApiResponse<ReviewSource>>(
+  const { data } = await apiClient.get<ApiResponse<ReviewSource & ScheduleVersion & {
+    snapshot?: { format?: number; exams?: ManagedExam[]; changes?: RecordedChange[] } | null;
+  }>>(
     `/scheduler/versions/${versionId}`
   );
-  return readDraftReview(data.data);
+  const { snapshot, validation, ...version } = data.data;
+  const exams = version.active && snapshot?.format === 4 ? readManagedExams(snapshot.exams) : [];
+  const changes = snapshot?.format === 4 ? changeSummary(snapshot.changes) : [];
+  return { version, exams, changes, review: readDraftReview(data.data) };
 }
 
-/**
- * 获取排考版本列表
- */
-export async function getScheduleVersions(): Promise<ScheduleVersion[]> {
-  const { data } = await apiClient.get<ApiResponse<{ items: ScheduleVersion[] }>>('/scheduler/versions');
-  return data.data.items;
+export interface VersionIndex {
+  items: ScheduleVersion[];
+  revision: number;
+  active_version_id: number | null;
+}
+
+export async function getVersionIndex() {
+  const { data } = await apiClient.get<ApiResponse<VersionIndex>>('/scheduler/versions');
+  return data.data;
+}
+
+export async function switchOfficialVersion({
+  action, versionId, body,
+}: {
+  action: VersionAction;
+  versionId: number;
+  body: { expected_revision: number; reason: string };
+}) {
+  const { data } = await apiClient.post<ApiResponse<{
+    version_id: number;
+    period_id: number;
+    revision: number;
+  }>>(`/scheduler/${action}/${versionId}`, body);
+  return data.data;
 }

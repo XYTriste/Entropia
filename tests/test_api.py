@@ -17,10 +17,9 @@
 """
 
 import pytest
-from sqlalchemy import select
 
-from app.models import CourseClass, Exam, ExamClassroomClass, ExamTeacher
-from app.models.exam import ExamStatus
+from app.models import CourseClass, ExamClassroomClass
+from tests import adjustment_cases as cases
 
 
 def response_data(response):
@@ -701,95 +700,73 @@ class TestExamResultAPI:
         assert data["items"] == []
 
 
-@pytest.mark.usefixtures("legacy_adjustment_routes")
+@pytest.mark.usefixtures("sample_time_slots")
 class TestTeacherTransferAPI:
-    """React 调剂页面使用的独立 /transfer 路径。"""
+    """React 旧路径与 /adjustments 共用发布版本、修订号和撤销历史。"""
 
-    async def test_swap_exams(
-        self,
-        client,
-        db_session,
-        sample_exam,
-        sample_courses,
-        sample_time_slots,
-        sample_classrooms,
-        sample_teachers,
-    ):
-        teacher_a, teacher_b = sample_teachers[0], sample_teachers[2]
-        second = Exam(
-            course_id=sample_courses[3].id,
-            time_slot_id=sample_time_slots[1].id,
-            status=ExamStatus.SCHEDULED,
-            teacher_assignments=[
-                ExamTeacher(
-                    teacher_id=teacher_b.id, classroom_id=sample_classrooms[1].id
-                )
-            ],
+    async def test_swap_exams(self, client, db_session):
+        plan = await cases.publish(client, db_session)
+        a, b = plan["exams"]
+        source, target = cases.team(a)[0], cases.team(b)[0]
+        initial = await cases.loads(db_session)
+        change = await cases.edit(
+            client,
+            "transfer/swap",
+            teacher_a_id=source,
+            teacher_b_id=target,
+            exam_a_id=a["exam_id"],
+            exam_b_id=b["exam_id"],
         )
-        db_session.add(second)
-        teacher_b.current_slots = 1
-        await db_session.flush()
-        result = response_data(
-            await client.post(
-                "/api/transfer/swap",
-                json={
-                    "teacher_a_id": teacher_a.id,
-                    "teacher_b_id": teacher_b.id,
-                    "exam_a_id": sample_exam.id,
-                    "exam_b_id": second.id,
-                    "reason": "调班",
-                },
-            )
-        )
-        assert result["success"] is True
-        assignments = await db_session.execute(
-            select(ExamTeacher.teacher_id, ExamTeacher.exam_id)
-        )
-        assert set(assignments) == {
-            (teacher_b.id, sample_exam.id),
-            (sample_teachers[1].id, sample_exam.id),
-            (teacher_a.id, second.id),
-        }
+        updated = await cases.snapshot(client, change["version_id"])
+        assert cases.team(updated["exams"][0]) == [target, cases.team(a)[1]]
+        assert cases.team(updated["exams"][1]) == [source, cases.team(b)[1]]
+        assert await cases.loads(db_session) == initial
 
     @pytest.mark.parametrize("path", ["transfer", "batch"])
-    async def test_transfer(
-        self, client, path, db_session, sample_exam, sample_teachers
-    ):
-        source_id = await db_session.scalar(
-            select(ExamTeacher.teacher_id).where(ExamTeacher.exam_id == sample_exam.id)
+    async def test_transfer(self, client, path, db_session):
+        plan = await cases.publish(client, db_session)
+        exam = plan["exams"][0]
+        source = cases.team(exam)[0]
+        target = await cases.substitute(db_session)
+        scope = (
+            {"exam_id": exam["exam_id"]}
+            if path == "transfer"
+            else {"exam_ids": [exam["exam_id"]]}
         )
-        target = next(t for t in sample_teachers if t.current_slots == 0)
-        payload = {
-            "from_teacher_id": source_id,
-            "to_teacher_id": target.id,
-            "reason": "补位",
-        }
-        if path == "transfer":
-            payload["exam_id"] = sample_exam.id
-        else:
-            payload["exam_ids"] = [sample_exam.id]
-        result = response_data(await client.post(f"/api/transfer/{path}", json=payload))
-        assert result["success"] is True
-        assert result["operation_id"]
+        change = await cases.edit(
+            client,
+            f"transfer/{path}",
+            from_teacher_id=source,
+            to_teacher_id=target,
+            **scope,
+        )
         if path == "batch":
-            assert result["transferred_count"] == 1
-        assigned = set(
-            await db_session.scalars(
-                select(ExamTeacher.teacher_id).where(
-                    ExamTeacher.exam_id == sample_exam.id
-                )
-            )
-        )
-        assert target.id in assigned
-        assert source_id not in assigned
-        await db_session.refresh(target)
-        assert target.current_slots == 1
+            assert change["transferred_count"] == 1
+        updated = await cases.snapshot(client, change["version_id"])
+        assert cases.team(updated["exams"][0]) == [target, cases.team(exam)[1]]
+        current = await cases.loads(db_session)
+        assert (current[source], current[target]) == (0, 1)
+        history = response_data(await client.get("/api/transfer/history"))
+        assert history["total"] == 1
+        (action,) = history["items"]
+        assert action["operation_id"] == change["operation_id"]
+        assert action["operator"] == "test-admin"
+        assert action["parent_version_id"] == change["parent_version_id"]
+        assert action["reason"] == "紧急调班"
+        assert action["revision"] == 2
+        undone = await cases.edit(client, "adjustments/undo-last", revision=2)
+        assert (await cases.snapshot(client, undone["version_id"]))["exams"] == plan[
+            "exams"
+        ]
 
     @pytest.mark.parametrize("path", ["transfer", "batch", "swap"])
-    async def test_missing_ids(self, client, path):
-        resp = await client.post(f"/api/transfer/{path}", json={})
-        assert resp.status_code == 400
-        assert "参数" in resp.json()["detail"]
+    async def test_missing_ids(self, client, path, db_session):
+        await cases.publish(client, db_session)
+        resp = await client.post(
+            f"/api/transfer/{path}", json={"expected_revision": 1, "reason": "调剂"}
+        )
+        assert resp.status_code == 422
+        assert all(error["type"] == "missing" for error in resp.json()["detail"])
 
 
 class TestAuditLogAPI:

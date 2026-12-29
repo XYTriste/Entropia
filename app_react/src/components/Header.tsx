@@ -73,7 +73,7 @@ export default function Header() {
         {/* Desktop Navigation */}
         <nav className="hidden md:flex items-center gap-1">
           {navItems.map((item, index) => {
-              if (item.path === '/audit-logs' && !isAdmin) return null;
+              if (['/audit-logs', '/adjustments', '/transfer'].includes(item.path) && !isAdmin) return null;
               if (item.path === '/scheduler' && !canWrite) return null;
             const Icon = item.icon;
             const isActive = location.pathname === item.path;

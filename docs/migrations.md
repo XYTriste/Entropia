@@ -1,6 +1,6 @@
 # 排考数据库初始化与旧库升级
 
-在 `exam-scheduler` 根目录运行以下命令。使用专用 PostgreSQL 数据库，先在独立恢复副本验证。不要把真实连接信息放入仓库。
+在 `exam-scheduler` 根目录运行以下命令。使用专用 PostgreSQL 数据库。已有库应先暂停写入，完成全库备份，并在独立恢复副本演练升级。应用内的 SQL 导出只含部分业务数据，不能用于完整还原。不要把真实连接信息放入仓库。
 
 ## 数据库选择规则
 
@@ -20,7 +20,7 @@ python -m alembic check
 ```
 
 - `--check` 只读。空库返回空库提示。已有版本的库列出当前 Alembic 修订号，未核实表结构时不能仅凭该编号判断数据完好。
-- 初始化脚本使用同一连接和事务，执行 `upgrade head` 并补齐周一至周五的 T1–T4 模板。可以顺序重复运行，请避免并行初始化。保留已生成的日期时段和现有模板的时间，不重排、不发布。模板重复或编码错误会停止。网页上的“重置时段”会删除已有时段，不能代替此脚本。
+- 初始化脚本使用同一连接和事务，执行 `upgrade head` 并补齐周一至周五的 T1–T4 模板。可以顺序重复运行，请避免并行初始化。保留已生成的日期时段和现有模板的时间，不重排、不发布。模板重复或编码错误会停止。网页只能在没有日历和安排时补齐模板，不能代替数据库迁移。
 - `python -m alembic current` 核对版本，`python -m alembic check` 比对数据库与 ORM 的可检测差异。版本已登记的旧库可直接使用初始化脚本。仅运行 `python -m alembic upgrade head` 会创建或更新结构，不会填充模板。
 - Docker 中可在上述命令前加 `docker compose exec api`。首次部署应在开放业务写入之前完成初始化。
 
@@ -28,20 +28,46 @@ python -m alembic check
 
 ```text
 48a7f01ce0b2 → 1a529a0f1cbd → 971e7b161b7c ┬→ 6884e3d3c637 ┐
-                                         └→ 9b84789eae36 ┴→ a3957421712f
+                                         └→ 9b84789eae36 ┴→ a3957421712f → 7e1f43d88b20
 ```
+
+## 考试批次与旧考表核对
+
+迁移 `7e1f43d88b20` 新增 `exam_periods`、时段所属批次，以及版本的批次、父版本、基准修订号、操作人、原因、类型和输入快照字段。
+
+- 当所有带日期时段整体构成从周一开始的连续 1–4 周，周一至周五每天恰好有 T1–T4 各一条、星期与日期相符、起止时间符合 `HH:MM` 且按节次排列无重叠时，迁移将它们归入一个批次。原时段编号、时间、考试与巡考引用保持不变，周模板的 `period_id` 始终为空。
+- 如果旧日历残缺、存在重复、间断或时间冲突，所有旧日期记录都保留且 `period_id` 为空。请核对备份、实际考试日期和引用关系，不能通过删除部分时段或强行指定批次来消除差异。
+- 旧版本保留原状态和快照，新字段留空。新批次的 `revision` 初始为 0，`active_version_id` 留空。历史“已发布”标记不能证明旧考表已经核验。若系统提示现行考表或批次指针不一致，应先核对原始考表和工作量，保留历史数据，暂停发布。
+
+升级后可用只读查询核对时段归属。每个完整批次应有 `20 × weeks` 个带日期时段，第二条查询列出待核查的旧日期记录。
+
+```sql
+SELECT p.id, p.start_date, p.weeks, p.active_version_id, p.revision, COUNT(t.id) AS dated_slots
+FROM exam_periods p
+LEFT JOIN time_slots t ON t.period_id = p.id AND t.exam_date IS NOT NULL
+GROUP BY p.id, p.start_date, p.weeks, p.active_version_id, p.revision
+ORDER BY p.start_date;
+
+SELECT id, exam_date, day_of_week, slot_code, start_time, end_time
+FROM time_slots
+WHERE exam_date IS NOT NULL AND period_id IS NULL
+ORDER BY exam_date, slot_code, id;
+```
+
+登录后通过 `GET /api/time-slots/periods` 查看批次，`GET /api/time-slots/?period_id=1` 查询指定批次与周模板。缺省优先显示有生效版本的批次，否则显示最早批次。若尚无批次，可查看未归属的旧时段。重复提交完全相同的生成请求会复用原时段。管理员可在 `POST /api/time-slots/generate` 中显式指定 `new_period: true` 创建日期不重叠的批次，新建不会切换现行考表。
 
 ## 无版本号的旧库
 
-旧版 `create_all` 可能创建过业务表，却没有写入 `alembic_version`。直接运行初始化或创建基线会拒绝覆盖现有表。接管前应暂停写入，完成 PostgreSQL 全库备份，在独立副本恢复并演练下列步骤。应用内的 SQL 导出只含部分业务数据，不能用于完整还原。
+旧版 `create_all` 可能创建过业务表，却没有写入 `alembic_version`。直接运行初始化会拒绝覆盖现有表。请在独立恢复副本中演练下列步骤。
 
 1. 对副本运行 `python scripts/init_db.py --check`。脚本检查 Alembic 可比对的表、字段、索引、约束、主键和 PostgreSQL 枚举。它不验证所有触发器、服务器端默认值或业务数据。若出现未知差异，请保留旧库并核对建库历史、实际结构与数据，勿直接执行 `stamp head`。
 2. 只在核对后选择与提示匹配的一条命令。脚本会再次检查结构和版本，再登记该版本并升级。
 
 | 旧库结构 | 核对后的接管命令 |
 | --- | --- |
-| 已有日期和最大监考天数，仅缺 AB 卷专业偏好与容忍度 | `python scripts/init_db.py --adopt 6884e3d3c637` |
-| 与当前完整结构匹配 | `python scripts/init_db.py --adopt a3957421712f` |
+| 有日期和最大监考天数，尚无 AB 卷专业偏好、容忍度及考试批次 | `python scripts/init_db.py --adopt 6884e3d3c637` |
+| 已有 AB 卷偏好与容忍度，尚无考试批次和版本来源字段 | `python scripts/init_db.py --adopt a3957421712f` |
+| 已有完整考试批次和版本来源字段，与当前结构匹配 | `python scripts/init_db.py --adopt 7e1f43d88b20` |
 
 3. 执行 `python -m alembic current` 和 `python -m alembic check`。核对原有配置、教师场次、考试日期、考场分班、监考、巡考和历史版本快照。旧配置的新增 AB 卷偏好默认关闭，容忍度为 0.15。已有日期时段应保持不变，模板应恰好 20 条。通过后在停写窗口按相同流程升级目标库。
 4. 若迁移失败，先检查 PostgreSQL 事务是否回滚。若升级后发现业务差异，应保持停写，恢复备份到独立库并核对后切换。**禁止使用 `downgrade base` 恢复业务数据**，该操作会删除基线表和枚举。
@@ -49,9 +75,9 @@ python -m alembic check
 ## 迁移回归
 
 ```sh
-python -m pytest -q tests/test_database_config.py tests/test_migrations.py
+python -m pytest -q tests/test_database_config.py tests/test_migrations.py tests/test_exam_periods.py
 ```
 
 默认使用 SQLite 内存库，并离线生成 PostgreSQL SQL。运行 PostgreSQL 实例测试时，请显式把 `SCHEDULER_TEST_POSTGRES_URL` 设置为独立测试库的同步连接，测试账号需要创建 schema 的权限。测试仅在随机 schema 中执行，事务结束后回滚，不读取应用的数据库地址作为测试目标。
 
-用例覆盖空库建表、空测试结构降级与重建、保留已有配置的分支升级、两种无版本旧库的识别与接管、拒绝不完整结构、模板补齐与重复初始化。另有模拟已发布考表的回归用例，逐表核对原有日期、自定义时段、考生、班级、考试、考场、监考、巡考、版本快照和审计记录。新迁移应追加修订，若要扩展无版本旧库支持，请同时维护接管规则及对应回归样例。
+用例覆盖空库建表、空测试结构降级与重建、保留已有配置的分支升级、三种无版本结构的识别与接管、拒绝不完整结构、模板补齐与重复初始化。另有模拟已发布考表的回归用例，逐表核对原有日期、自定义时段、考生、班级、考试、考场、监考、巡考、版本快照和审计记录。批次用例验证完整旧日历归属、残缺日历只读、权限、复用与日期重叠保护。新迁移应追加修订，若要扩展无版本旧库支持，请同时维护接管规则及对应回归样例。

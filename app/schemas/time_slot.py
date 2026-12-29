@@ -40,6 +40,7 @@ class TimeSlotUpdate(BaseModel):
 class TimeSlotResponse(TimeSlotBase):
     """时段响应模型"""
     id: int
+    period_id: int | None = Field(None, description="考试批次，周模板和未归属的旧时段为空")
     date_label: Optional[str] = Field(None, description="日期标签 (如 06-02)")
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
