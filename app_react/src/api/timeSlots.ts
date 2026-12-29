@@ -15,7 +15,18 @@ export async function getPeriods(): Promise<ExamPeriod[]> {
 
 export async function getTimeSlots(periodId?: number): Promise<TimeSlot[]> {
   const { data } = await apiClient.get<GetJSON<'/api/time-slots/'>>('/time-slots/', { params: periodId ? { period_id: periodId } : undefined });
-  return data.data.items.map((item) => ({
+  return data.data.items.map(toTimeSlot);
+}
+
+export async function getTemplates(signal: AbortSignal) {
+  const { data } = await apiClient.get<GetJSON<'/api/time-slots/'>>('/time-slots/', {
+    params: { templates_only: true }, signal,
+  });
+  return data.data.items.map(toTimeSlot);
+}
+
+export function toTimeSlot(item: Schema['SlotUsage']): TimeSlot {
+  return {
     id: item.id,
     code: item.slot_code,
     name: [item.exam_date || item.day_name, item.slot_code].join(' '),
@@ -26,7 +37,7 @@ export async function getTimeSlots(periodId?: number): Promise<TimeSlot[]> {
     isContinuous: item.is_continuous === true,
     examDate: item.exam_date ?? undefined,
     dateLabel: item.date_label ?? undefined,
-  }));
+  };
 }
 
 /**

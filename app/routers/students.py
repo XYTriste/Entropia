@@ -5,12 +5,15 @@
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from app.crud import student as student_crud
+from app.crud.pagination import read_page
 from app.database import get_db
+from app.schemas.base_pages import BasePage, StudentListItem
+from app.schemas.responses import Result
 from app.models.class_ import Class
 from app.models.student import Student
 from app.schemas.student import StudentCreate, StudentResponse, StudentUpdate
@@ -18,7 +21,7 @@ from app.schemas.student import StudentCreate, StudentResponse, StudentUpdate
 router = APIRouter()
 
 
-@router.get("/", response_model=dict)
+@router.get("/", response_model=Result[BasePage[StudentListItem]])
 async def list_students(
     db: AsyncSession = Depends(get_db),
     skip: int = Query(0, ge=0),
@@ -28,7 +31,7 @@ async def list_students(
     all: bool = Query(False, description="返回所有记录"),
 ) -> dict:
     """获取学生列表 (支持按班级过滤)"""
-    query = select(Student).options(selectinload(Student.class_))
+    query = select(Student).options(joinedload(Student.class_))
 
     if class_id:
         query = query.where(Student.class_id == class_id)
@@ -37,15 +40,7 @@ async def list_students(
             (Student.name.ilike(f"%{search}%")) | (Student.student_no.ilike(f"%{search}%"))
         )
 
-    count_query = select(func.count()).select_from(query.subquery())
-    count_result = await db.execute(count_query)
-    total = count_result.scalar_one() or 0
-
-    if not all:
-        query = query.offset(skip).limit(limit)
-    query = query.order_by(Student.id)
-    result = await db.execute(query)
-    items = result.scalars().all()
+    total, _, items = await read_page(db, query, Student.id, skip, limit, all)
 
     data_items = []
     for s in items:

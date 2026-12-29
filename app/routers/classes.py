@@ -5,12 +5,15 @@
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from app.crud import class_ as class_crud
+from app.crud.pagination import read_page
 from app.database import get_db
+from app.schemas.base_pages import BasePage, ClassListItem
+from app.schemas.responses import Result
 from app.models.class_ import Class
 from app.models.major import Major
 from app.schemas.class_ import ClassCreate, ClassResponse, ClassUpdate
@@ -18,7 +21,7 @@ from app.schemas.class_ import ClassCreate, ClassResponse, ClassUpdate
 router = APIRouter()
 
 
-@router.get("/", response_model=dict)
+@router.get("/", response_model=Result[BasePage[ClassListItem]])
 async def list_classes(
     db: AsyncSession = Depends(get_db),
     skip: int = Query(0, ge=0),
@@ -27,26 +30,25 @@ async def list_classes(
     grade: int | None = Query(None, description="按年级过滤"),
     search: str | None = Query(None, description="按名称搜索"),
     all: bool = Query(False, description="返回所有记录"),
+    include_major: bool = Query(False, description="搜索时同时匹配专业名称"),
+    exact_name: str | None = Query(None, description="严格匹配班名，用于按班名和年级查找"),
 ) -> dict:
     """获取班级列表 (支持按专业过滤)"""
-    query = select(Class).options(selectinload(Class.major))
+    query = select(Class).options(joinedload(Class.major))
 
     if major_id:
         query = query.where(Class.major_id == major_id)
     if grade:
         query = query.where(Class.grade == grade)
+    if exact_name is not None:
+        query = query.where(Class.name == exact_name)
     if search:
-        query = query.where(Class.name.ilike(f"%{search}%"))
+        matches = Class.name.ilike(f"%{search}%")
+        if include_major:
+            matches |= Class.major.has(Major.name.ilike(f"%{search}%"))
+        query = query.where(matches)
 
-    count_query = select(func.count()).select_from(query.subquery())
-    count_result = await db.execute(count_query)
-    total = count_result.scalar_one() or 0
-
-    if not all:
-        query = query.offset(skip).limit(limit)
-    query = query.order_by(Class.id)
-    result = await db.execute(query)
-    items = result.scalars().all()
+    total, _, items = await read_page(db, query, Class.id, skip, limit, all)
 
     # 构建响应 (含专业名称)
     data_items = []

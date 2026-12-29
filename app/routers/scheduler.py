@@ -1,222 +1,63 @@
-"""排考草稿、版本查询、发布、回滚与配置。"""
+"""排考队列、版本查询、发布、回滚与配置。"""
 
 import json
-import logging
-import uuid
-from datetime import date, datetime
-from typing import Any, Literal, Optional
+from datetime import date
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.access import Identity, authorize
 from app.database import get_db
-from app.models import ExamPeriod, ScheduleConfig, ScheduleVersion
+from app.models import ExamPeriod, ScheduleConfig, ScheduleTask, ScheduleVersion
 from app.models.schedule_version import ScheduleVersionStatus
 from app.schemas.responses import Result, ScheduleJob, VersionDetail, VersionList, VersionSwitch
+from app.schemas.task import ScheduleRunRequest
 from app.services.data_guard import lock_schedule_inputs
-from app.services.exam_periods import resolve_period
-from app.services.schedule_inputs import read_inputs
-from app.services.version_snapshot import make_snapshot
-from app.services.versioning import (
-    build_version,
-    get_version,
-    switch_version,
-    verify_version,
-    version_data,
-    version_state,
-    reviewed_detail,
-)
+from app.services.schedule_queue import cancel_job, enqueue, find_job, job_data
+from app.services.versioning import get_version, reviewed_detail, switch_version, version_state
 
 router = APIRouter()
-logger = logging.getLogger(__name__)
-
-# 排考任务内存存储 (生产环境应使用 Redis)
-_scheduler_jobs: dict[str, dict[str, Any]] = {}
 
 
-# ============================================================
-# 请求模型
-# ============================================================
+@router.post("/run", status_code=202, response_model=Result[ScheduleJob])
+async def run_scheduler(req: ScheduleRunRequest, db: AsyncSession = Depends(get_db)):
+    """登记排考任务并返回任务号。后台只会生成草稿，发布仍需管理员确认。"""
+    task = await enqueue(db, req)
+    return {"code": 0, "message": task.stage, "data": await job_data(db, task)}
 
 
-class ScheduleRunRequest(BaseModel):
-    """运行排考引擎请求"""
-
-    period_id: int | None = Field(None, ge=1)
-    course_ids: list[int] | None = Field(None, description="指定排考的课程ID列表 (None=全部)")
-    strategy: Literal["full", "public_only", "major_only"] = Field(
-        "full", description="策略: full / public_only / major_only"
+@router.get("/latest", response_model=Result[ScheduleJob | None])
+async def latest_scheduler_job(db: AsyncSession = Depends(get_db)):
+    """恢复登录账号自己的任务，优先返回仍在执行或排队的请求。"""
+    task = await db.scalar(
+        select(ScheduleTask)
+        .where(ScheduleTask.operator == db.info["operator"])
+        .order_by(ScheduleTask.active_key.is_(None), ScheduleTask.id.desc())
+        .limit(1)
+        .execution_options(populate_existing=True)
     )
-    fixed_teachers_per_room: int | None = Field(
-        None, ge=1, le=2, description="每教室固定监考人数 (None=使用数据库配置)"
-    )
-    enable_max_days_constraint: bool | None = Field(
-        None, description="是否启用最大监考天数约束 (None=使用数据库配置)"
-    )
-    enable_day_continuity_constraint: bool | None = Field(
-        None, description="是否启用日期连续性约束 (None=使用数据库配置)"
-    )
-    max_days: int | None = Field(
-        None, ge=1, le=5, description="最大监考天数上限 (None=使用数据库配置或引擎自动计算)"
-    )
-    exam_start_date: Optional[date] = Field(None, description="考试起始日期 (None=使用数据库配置)")
-    exam_weeks: Optional[int] = Field(
-        None, ge=1, le=4, description="考试周数 (None=使用数据库配置)"
-    )
+    data = await job_data(db, task, skip_missing=True) if task else None
+    return {"code": 0, "message": "success", "data": data}
 
 
-async def _prepare(db, req, inputs, state):
-    by_id = {c.id: c for c in inputs.courses}
-    if not by_id:
-        raise ValueError("没有可用的课程")
-    if req.course_ids and (
-        len(set(req.course_ids)) != len(req.course_ids) or not set(req.course_ids) <= by_id.keys()
-    ):
-        raise ValueError("所选课程重复、不存在或已停用")
-    selected = set(req.course_ids or by_id)
-    if req.strategy != "full":
-        selected = {
-            cid for cid in selected if by_id[cid].course_type == req.strategy.removesuffix("_only")
-        }
-    if not selected:
-        raise ValueError("所选范围内没有可排课程")
-    if not inputs.classrooms:
-        raise ValueError("没有可用的教室")
-    if (
-        req.exam_start_date and req.exam_start_date.isoformat() != inputs.calendar["start_date"]
-    ) or (req.exam_weeks and req.exam_weeks != inputs.calendar["weeks"]):
-        raise ValueError("考试起始日期或周数与已有日历不一致")
-    full = req.strategy == "full" and selected == by_id.keys()
-    kind = "full" if full else "partial"
-    retained = []
-    inherited = {}
-    if state.active_id and state.period_id == inputs.period_id and not state.blocked:
-        active = await get_version(db, state.active_id)
-        _, parent_inputs, _, exams = await verify_version(db, active, check_config=False)
-        # AB 两卷是一个整体，任一卷锁定则保留整门课。
-        locked = {e.course_id for e in exams if e.is_locked}
-        retained = [e for e in exams if e.course_id not in selected or e.course_id in locked]
-        if not full:
-            kind = "derived"
-            inherited = parent_inputs["overrides"]
-    checked = [c for c in inputs.courses if c.id in selected or kind == "derived"]
-    return kind, checked, retained, inherited
+@router.get("/status/{job_id}", response_model=Result[ScheduleJob])
+async def get_scheduler_status(
+    job_id: str, db: AsyncSession = Depends(get_db), identity: Identity = Depends(authorize)
+):
+    task = await find_job(db, job_id, admin=identity.role == "admin")
+    return {"code": 0, "message": "success", "data": await job_data(db, task)}
 
 
-@router.post("/run", response_model=Result[ScheduleJob], response_model_exclude_unset=True)
-async def run_scheduler(req: ScheduleRunRequest, db: AsyncSession = Depends(get_db)) -> dict:
-    """生成完整版本或局部预览。历史实表不参与自动覆盖。"""
-    job_id = str(uuid.uuid4())
-    job = _scheduler_jobs[job_id] = {
-        "job_id": job_id,
-        "status": "running",
-        "created_at": datetime.now().isoformat(),
-        "result": None,
-    }
-
-    def failed(message):
-        job.update(status="failed", error=message)
-        return {"code": 0, "message": "排考未完成", "data": job}
-
-    try:
-        period = await resolve_period(db, req.period_id)
-        if not period:
-            return failed("请先生成考试批次及带日期的时段")
-        inputs = await read_inputs(db, period.id)
-        state = await version_state(db, verify_projection=True)
-        kind, checked, retained, inherited = await _prepare(db, req, inputs, state)
-        overrides = inherited | req.model_dump(
-            include={
-                "fixed_teachers_per_room",
-                "enable_max_days_constraint",
-                "enable_day_continuity_constraint",
-                "max_days",
-            },
-            exclude_none=True,
-        )
-        frozen = inputs.freeze(overrides)
-        result = inputs.engine(overrides).run(
-            courses=checked,
-            classrooms=inputs.classrooms,
-            teachers=inputs.teachers,
-            time_slots=inputs.slots,
-            exam_start_date=period.start_date,
-            exam_weeks=period.weeks,
-            retained_exams=retained,
-        )
-        # 长时间求解时不占有写锁。保存前在同一事务内确认输入与父版本均未变化。
-        await lock_schedule_inputs(db, exclusive=True)
-        try:
-            current = await read_inputs(db, inputs.period_id)
-            unchanged = current.freeze(overrides) == frozen
-        except ValueError:
-            unchanged = False
-        if not unchanged or await version_state(db, verify_projection=True) != state:
-            await db.rollback()
-            return failed(
-                "排考期间基础资料已删除或变更，或现行版本、日历、配置已调整，请重新生成草稿"
-            )
-
-        snapshot = make_snapshot(
-            inputs,
-            frozen,
-            result,
-            scope={"strategy": req.strategy, "course_ids": req.course_ids},
-            kind=kind,
-            revision=state.revision,
-            parent_id=state.active_id,
-            checked_courses=checked,
-        )
-        version = build_version(
-            db,
-            snapshot,
-            frozen,
-            description=f"自动排考草稿（{len(checked)} 门课程）",
-            reason="自动排考" if kind != "derived" else "从现行版本局部重排",
-        )
-        db.add(version)
-        await db.flush()
-        data = version_data(version, state, include_report=True)
-        data.update(
-            version_id=version.id,
-            exams_scheduled=len(result.exams),
-            violations=snapshot["violations"],
-            solve_time=f"{result.solve_time:.2f}s",
-        )
-        await db.commit()
-        job.update(
-            status="completed" if result.success else "completed_with_violations", result=data
-        )
-        return {"code": 0, "message": "success", "data": job}
-    except HTTPException:
-        _scheduler_jobs.pop(job_id, None)
-        raise
-    except ValueError as exc:
-        await db.rollback()
-        return failed(str(exc))
-    except Exception:
-        await db.rollback()
-        logger.exception("生成排考草稿失败，任务 %s", job_id)
-        return failed("生成排考草稿失败，请联系管理员查看日志")
-
-
-@router.get(
-    "/status/{job_id}", response_model=Result[ScheduleJob], response_model_exclude_unset=True
-)
-async def get_scheduler_status(job_id: str, db: AsyncSession = Depends(get_db)):
-    job = _scheduler_jobs.get(job_id)
-    if not job:
-        raise HTTPException(404, "排考任务不存在")
-    data = job["result"]
-    if data:
-        v = await db.get(ScheduleVersion, data["version_id"], populate_existing=True)
-        if not v or v.version_no != data["version_no"]:
-            raise HTTPException(404, "任务对应的草稿已删除")
-        state = await version_state(db, verify_projection=True)
-        data.update(await reviewed_detail(db, v, state))
-    return {"code": 0, "message": "success", "data": job}
+@router.post("/cancel/{job_id}", response_model=Result[ScheduleJob])
+async def cancel_scheduler_job(
+    job_id: str, db: AsyncSession = Depends(get_db), identity: Identity = Depends(authorize)
+):
+    """取消自己的任务。管理员可取消其他人的任务，已结束的任务保持原状。"""
+    task = await cancel_job(db, job_id, admin=identity.role == "admin")
+    return {"code": 0, "message": task.stage, "data": await job_data(db, task)}
 
 
 class SwitchRequest(BaseModel):
@@ -389,7 +230,7 @@ async def update_schedule_config(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """更新排考配置"""
-    await lock_schedule_inputs(db)
+    await lock_schedule_inputs(db, exclusive=True)
     result = await db.execute(select(ScheduleConfig).order_by(ScheduleConfig.id.desc()).limit(1))
     config = result.scalar_one_or_none()
     if not config:
@@ -408,8 +249,8 @@ async def update_schedule_config(
     config.ab_major_preference = req.ab_major_preference
     config.ab_major_tolerance = req.ab_major_tolerance
 
-    await db.commit()
-    await db.refresh(config)
+    # 配置和审计由请求会话统一提交，避免提前关闭事务后再读取配置。
+    await db.flush()
 
     return {
         "code": 0,

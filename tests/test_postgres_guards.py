@@ -6,7 +6,9 @@ from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport
+from tests.task_client import TaskClient, solve_in_test
+from app.services.schedule_worker import run_once
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import get_db
@@ -14,6 +16,7 @@ from app.main import app
 from app.models import (
     ExamPeriod,
     Exam,
+    ScheduleTask,
     ScheduleVersion,
     AuditLog,
     Class,
@@ -73,8 +76,11 @@ async def pg_sessions(monkeypatch):
 
 
 async def test_concurrent_calendars_and_drafts(pg_sessions, access_codes):
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test", auth=access_codes["admin"]
+    async with TaskClient(
+        sessions=pg_sessions,
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        auth=access_codes["admin"],
     ) as client:
         url = "/api/time-slots/generate"
         week = {"start_date": "2026-06-01", "weeks": 1}
@@ -98,7 +104,7 @@ async def test_concurrent_calendars_and_drafts(pg_sessions, access_codes):
                 db.add(Teacher(name=f"模拟教师{i}", teacher_type=role, max_slots=3))
 
         async def create_draft():
-            response = await client.post("/api/scheduler/run", json={})
+            response = await client.generate({})
             assert response.status_code == 200
             job = response.json()["data"]
             assert job["status"] == "completed", job
@@ -106,7 +112,26 @@ async def test_concurrent_calendars_and_drafts(pg_sessions, access_codes):
             assert job["result"]["publishable"] is True
             return job["result"]["version_id"]
 
-        first, second = await asyncio.gather(create_draft(), create_draft())
+        # 两次相同的提交只占一条队列记录，两个独立 worker 仅能领取一次。
+        responses = await asyncio.gather(
+            client.post("/api/scheduler/run", json={"request_key": "tab-a"}),
+            client.post("/api/scheduler/run", json={"request_key": "tab-b"}),
+        )
+        assert [r.status_code for r in responses] == [202, 202]
+        job_id = responses[0].json()["data"]["job_id"]
+        assert job_id == responses[1].json()["data"]["job_id"]
+        taken = await asyncio.gather(
+            run_once(pg_sessions, solver=solve_in_test), run_once(pg_sessions, solver=solve_in_test)
+        )
+        assert sorted(taken) == [False, True]
+        status = (await client.get(f"/api/scheduler/status/{job_id}")).json()["data"]
+        assert status["status"] == "completed", status
+        first = status["result"]["version_id"]
+        for key in ("tab-a", "tab-b"):
+            retry = await client.post("/api/scheduler/run", json={"request_key": key})
+            assert retry.json()["data"]["result"]["version_id"] == first
+        # 用户完成后有意再生成一份，继续验收两个候选草稿同时发布的互斥性。
+        second = await create_draft()
         assert first != second
         assert (await client.post(f"/api/scheduler/apply/{first}")).status_code == 409
         assert (
@@ -157,8 +182,11 @@ async def test_concurrent_calendars_and_drafts(pg_sessions, access_codes):
 
 async def test_io_concurrency_and_sql_roundtrip(pg_sessions, access_codes):
     """真实并发导入、跨会话导出，核对生成的 SQL 可在同结构空考表复原一次。"""
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test", auth=access_codes["admin"]
+    async with TaskClient(
+        sessions=pg_sessions,
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        auth=access_codes["admin"],
     ) as client:
         url = "/api/import-export/import-excel-all"
         files = {"file": ("demo.xlsx", sample_workbook())}
@@ -175,7 +203,7 @@ async def test_io_concurrency_and_sql_roundtrip(pg_sessions, access_codes):
         week = {"start_date": "2026-06-01", "weeks": 2}
         response = await client.post("/api/time-slots/generate", json=week)
         assert response.status_code == 200, response.text
-        job = (await client.post("/api/scheduler/run", json={})).json()["data"]
+        job = (await client.generate({})).json()["data"]
         assert job["status"] == "completed", job
         vid = job["result"]["version_id"]
         detail = (await client.get(f"/api/scheduler/versions/{vid}")).json()["data"]
@@ -203,3 +231,49 @@ async def test_io_concurrency_and_sql_roundtrip(pg_sessions, access_codes):
             assert not await db.scalar(sa.select(ExamPeriod.active_version_id))
     finally:
         engine.dispose()
+
+
+async def test_concurrent_cancel_while_final_write_is_blocked(pg_sessions, access_codes):
+    """推迟保存事务，验证取消可在独立连接上抢先落库，且不会生成草稿或触碰实表。"""
+    async with TaskClient(
+        sessions=pg_sessions,
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        auth=access_codes["operator"],
+    ) as client:
+        response = await client.post(
+            "/api/import-export/import-excel-all", files={"file": ("demo.xlsx", sample_workbook())}
+        )
+        assert response.json()["data"]["committed"]
+        response = await client.post(
+            "/api/time-slots/generate", json={"start_date": "2026-06-01", "weeks": 1}
+        )
+        assert response.status_code == 200
+        request = await client.post("/api/scheduler/run", json={"request_key": "race"})
+        job_id = request.json()["data"]["job_id"]
+        async with pg_sessions.begin() as barrier:
+            await barrier.execute(sa.text("LOCK TABLE time_slots IN SHARE MODE"))
+            worker = asyncio.create_task(run_once(pg_sessions, solver=solve_in_test))
+            try:
+                async with asyncio.timeout(4):
+                    while await barrier.scalar(sa.select(ScheduleTask.progress)) != 95:
+                        if worker.done():
+                            pytest.fail("任务未停在保存前")
+                        await asyncio.sleep(0.02)
+                cancel = await client.post(f"/api/scheduler/cancel/{job_id}")
+                assert cancel.json()["data"]["status"] == "cancelled"
+            finally:
+                await barrier.commit()
+                await worker
+        response = await client.get(f"/api/scheduler/status/{job_id}")
+        assert response.json()["data"]["status"] == "cancelled"
+        async with pg_sessions() as db:
+            assert await db.scalar(sa.select(ScheduleVersion.id)) is None
+            assert await db.scalar(sa.select(Exam.id)) is None
+            assert await db.scalar(sa.select(sa.func.sum(Teacher.current_slots))) == 0
+            assert (
+                await db.scalar(
+                    sa.select(AuditLog.operator).where(AuditLog.action == "schedule_cancel")
+                )
+                == "test-operator"
+            )

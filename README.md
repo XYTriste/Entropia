@@ -2,6 +2,8 @@
 
 **开发入口**　[本机开发与测试](docs/操作手册.md) · [数据库升级](docs/migrations.md) · [部署与日常操作](OPERATIONS.md) · [第一阶段验收记录](docs/phase1-baseline.md)
 
+使用现有数据库时先按[迁移指南](docs/migrations.md)升级到 `3c93963b39ea`。请同时启动 API 和[排考后台进程](docs/background-jobs.md)。
+
 先[配置账号](docs/access-control.md)，再[预检并导入资料](docs/data-io.md)。管理员可[复核、发布与回滚](docs/versioning.md)。旧考表保持只读。已有数据请先备份，在隔离恢复副本上[验证迁移](docs/migrations.md)。
 
 ## 系统简介
@@ -10,7 +12,8 @@
 
 - **适用场景**：中大型学院期末考试、补考、清考等各类考试排考
 - **核心能力**：
-  - 生成排考草稿，预览历史记录和现行考表
+  - 后台生成排考草稿，支持取消、刷新恢复、超时处理和重复提交保护
+  - 基础资料按页加载与查询，支持查看历史记录和现行考表
   - 个人账号分权及危险操作保护
   - 多维度可视化展示
 - **技术特色**：
@@ -50,43 +53,22 @@
 ### 8. 审计日志
 记录写入和导出请求的个人账号，服务日志可核对访问结果。
 
+### 9. 后台任务
+提交时返回任务编号。后台读取同一批次的资料，用独立子进程完成排考。进度、超时、失败和取消状态保存在数据库中，支持刷新恢复。详见[任务状态与故障处理](docs/background-jobs.md)。
+
 ### 10. 版本管理
 排考结果自动版本化，支持保存多个排考方案，可随时切换对比不同版本。
 
 ## 系统架构
 
-```
-                    +------------------+
-                    |     用户浏览器    |
-                    +--------+---------+
-                             |
-                    +--------v---------+
-                    |  Nginx (80端口)  |
-                    |  - 反向代理       |
-                    |  - 静态文件服务   |
-                    |  - Gzip压缩      |
-                    +--------+---------+
-                             |
-              +--------------+--------------+
-              |                             |
-    +---------v---------+       +-----------v---------+
-    |  /api/* 反向代理   |       |  /static/ 静态文件  |
-    |  -> api:8000      |       |  -> Nginx本地服务   |
-    +---------+---------+       +--------------------+
-              |
-    +---------v---------+
-    |  FastAPI 应用      |
-    |  - API路由         |
-    |  - 业务逻辑         |
-    |  - OR-Tools排考    |
-    +---------+---------+
-              |
-    +---------v---------+
-    |  PostgreSQL 15     |
-    |  - 基础数据         |
-    |  - 排考结果         |
-    |  - 审计日志         |
-    +-------------------+
+```mermaid
+flowchart LR
+    Browser[浏览器] --> Nginx[Nginx]
+    Nginx --> Web[React 与旧版静态页]
+    Nginx --> API[FastAPI]
+    API <--> DB[(PostgreSQL)]
+    Worker[排考后台进程] <-->|领取任务与保存草稿| DB
+    Worker <-->|输入与进度、结果| Solver[独立求解子进程]
 ```
 
 ## 技术栈
@@ -127,7 +109,7 @@ test -f .env || cp .env.example .env
 
 ```bash
 docker compose config --quiet
-docker compose build api nginx
+docker compose build api worker nginx
 docker compose up -d db
 docker compose run --rm api python scripts/init_db.py --check
 ```
@@ -165,11 +147,11 @@ docker compose exec api python scripts/generate_test_data.py
 docker compose ps
 
 # 查看日志
-docker compose logs -f api
+docker compose logs -f api worker
 docker compose logs -f db
 docker compose logs -f nginx
 
-# 重启服务
+# 单独重启 API，已领取的任务由 worker 继续处理
 docker compose restart api
 
 # 停止所有服务
@@ -220,6 +202,8 @@ python -m alembic check
 
 #### 5. 启动服务
 
+在项目根目录选择一种方式启动 API。
+
 ```bash
 # 开发模式（热重载）
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
@@ -228,108 +212,25 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
 ```
 
+另开一个终端，启用同一虚拟环境和数据库配置，启动持续运行的后台进程。
+
+```bash
+python -m scripts.schedule_worker
+```
+
 服务启动后，可访问[旧版静态页面](http://localhost:8000/static/index.html)。React 本机启动方式见[操作手册](docs/操作手册.md)。
 
-## 项目目录结构
+## 主要代码入口
 
-```
-exam-scheduler/
-├── app/                          # FastAPI应用主目录
-│   ├── __init__.py
-│   ├── main.py                   # FastAPI入口，注册路由和中间件
-│   ├── config.py                 # 应用配置（环境变量读取）
-│   ├── database.py               # 数据库连接（异步+同步引擎）
-│   ├── models/                   # SQLAlchemy数据模型
-│   │   ├── __init__.py
-│   │   ├── major.py              # 专业模型
-│   │   ├── class_group.py        # 班级模型
-│   │   ├── teacher.py            # 教师模型
-│   │   ├── student.py            # 学生模型
-│   │   ├── classroom.py          # 教室模型
-│   │   ├── course.py             # 课程模型
-│   │   ├── time_slot.py          # 考试时段模型
-│   │   ├── exam.py               # 考试安排模型
-│   │   ├── audit_log.py          # 审计日志模型
-│   │   └── schedule_version.py   # 排考版本模型
-│   ├── schemas/                  # Pydantic数据验证模型
-│   │   ├── __init__.py
-│   │   ├── major.py
-│   │   ├── class_group.py
-│   │   ├── teacher.py
-│   │   ├── student.py
-│   │   ├── classroom.py
-│   │   ├── course.py
-│   │   ├── time_slot.py
-│   │   ├── exam.py
-│   │   └── audit_log.py
-│   ├── crud/                     # 数据库CRUD操作
-│   │   ├── __init__.py
-│   │   ├── base.py               # 基础CRUD类
-│   │   ├── major.py
-│   │   ├── class_group.py
-│   │   ├── teacher.py
-│   │   ├── student.py
-│   │   ├── classroom.py
-│   │   ├── course.py
-│   │   ├── exam.py
-│   │   └── audit_log.py
-│   ├── routers/                  # API路由
-│   │   ├── __init__.py
-│   │   ├── majors.py             # 专业管理API
-│   │   ├── class_groups.py       # 班级管理API
-│   │   ├── teachers.py           # 教师管理API
-│   │   ├── students.py           # 学生管理API
-│   │   ├── classrooms.py         # 教室管理API
-│   │   ├── courses.py            # 课程管理API
-│   │   ├── time_slots.py         # 时段管理API
-│   │   ├── scheduler.py          # 排考引擎API
-│   │   ├── exams.py              # 考试安排API
-│   │   ├── audit_logs.py         # 审计日志API
-│   │   └── health.py             # 健康检查API
-│   ├── engine/                   # OR-Tools排考引擎
-│   │   ├── __init__.py
-│   │   ├── scheduler.py          # 排考求解器核心
-│   │   ├── constraints.py        # 约束定义
-│   │   ├── objective.py          # 优化目标
-│   │   └── utils.py              # 引擎工具函数
-│   ├── services/                 # 业务逻辑层
-│   │   ├── __init__.py
-│   │   ├── import_service.py     # 数据导入服务
-│   │   ├── export_service.py     # 数据导出服务
-│   │   └── teacher_transfer.py   # 教师调剂服务
-│   ├── utils/                    # 工具函数
-│   │   ├── __init__.py
-│   │   ├── excel_parser.py       # Excel解析工具
-│   │   ├── csv_parser.py         # CSV解析工具
-│   │   └── validators.py         # 数据验证工具
-│   └── static/                   # 前端静态文件
-│       ├── index.html            # 主页入口
-│       ├── css/
-│       │   └── style.css         # 自定义样式
-│       └── js/
-│           └── app.js            # 前端应用逻辑
-├── tests/                        # 测试目录
-│   ├── __init__.py
-│   ├── conftest.py               # Pytest配置和夹具
-│   ├── test_scheduler.py         # 排考引擎测试
-│   ├── test_api.py               # API接口测试
-│   └── test_import.py            # 数据导入测试
-├── migrations/                   # Alembic数据库迁移
-│   ├── versions/                 # 迁移脚本
-│   └── env.py                    # 迁移环境配置
-├── scripts/                      # 辅助脚本
-│   ├── init_db.py                # 数据库初始化
-│   └── generate_test_data.py     # 测试数据生成
-├── requirements.txt              # Python依赖清单
-├── alembic.ini                   # Alembic配置文件
-├── Dockerfile                    # Docker多阶段构建
-├── docker-compose.yml            # Docker编排
-├── nginx.conf                    # Nginx反向代理配置
-├── .dockerignore                 # Docker构建忽略
-├── .env.example                  # 环境变量模板
-├── Makefile                      # 常用命令快捷方式
-└── README.md                     # 项目说明文档
-```
+| 模块 | 文件 |
+| --- | --- |
+| API 与权限 | [应用入口](app/main.py)、[权限与审计](app/access.py)、[排考接口](app/routers/scheduler.py) |
+| 后台排考 | [启动命令](scripts/schedule_worker.py)、[任务队列](app/services/schedule_queue.py)、[后台处理](app/services/schedule_worker.py)、[子进程](app/engine/solver_process.py) |
+| 引擎与复核 | [主引擎](app/engine/scheduler.py)、[课程试排](app/engine/placement.py)、[监考分配](app/engine/staffing.py)、[独立校验](app/engine/validation.py) |
+| 版本 | [输入读取](app/services/schedule_inputs.py)、[快照](app/services/version_snapshot.py)、[发布、回滚与调整](app/services/versioning.py) |
+| 基础资料与报表 | [列表分页](app/crud/pagination.py)、[整批导入](app/services/import_pipeline.py)、[结果查询](app/services/result_data.py)、[导出数据](app/services/export_data.py) |
+| 前端 | [React](app_react/src/App.tsx)、[旧版](app/static/js/app.js)、[生成接口类型](app_react/scripts/generate-api.mjs) |
+| 部署 | [数据库初始化](scripts/init_db.py)、[迁移说明](docs/migrations.md)、[Compose](docker-compose.yml)、[Nginx](nginx.conf) |
 
 ## API文档
 
@@ -351,7 +252,9 @@ exam-scheduler/
 | `/api/classrooms/` | CRUD | 教室管理 |
 | `/api/courses/` | CRUD | 课程管理 |
 | `/api/time-slots/` | CRUD | 时段管理 |
-| `/api/scheduler/run` | POST | 执行自动排考 |
+| `/api/scheduler/run` | POST | 提交排考任务，HTTP 202 返回任务编号 |
+| `/api/scheduler/latest` | GET | 恢复本账号最近排考任务 |
+| `/api/scheduler/cancel/{job_id}` | POST | 取消排队或运行中的任务 |
 | `/api/scheduler/status/{job_id}` | GET | 查询排考状态 |
 | `/api/exams/` | GET | 按版本查看考试明细 |
 | `/api/import-export/import-excel-all` | POST | 七表预检与导入 |
@@ -398,7 +301,7 @@ uv pip compile --universal --python-version 3.11 --no-annotate --no-emit-index-u
 
 1. 在独立演练库录入基础资料并确认课程、班级关系。核对考生人数、教室和教师上限。
 2. 确认 20 个模板及考试周，生成带日期的时段。相同请求会复用原记录，拒绝破坏性的重新生成。
-3. 配置公共课指定时段、AB 卷和监考规则，选择课程范围后生成草稿。
+3. 配置公共课指定时段、AB 卷和监考规则，选择课程范围后提交[后台排考任务](docs/background-jobs.md)。查看进度和结果，刷新后可恢复。
 4. 核对版本号、逐班时段、教室、监考、巡考及多周工作量。查看校验状态和错误明细。局部预览不能发布。从现行版本派生的完整草稿会保留未选及锁定场次，管理员复核后才能发布。
 
 ## 硬约束与软偏好

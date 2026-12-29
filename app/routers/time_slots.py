@@ -11,14 +11,17 @@ from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, select
+from sqlalchemy import String, cast, or_, select
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.access import Identity, authorize
 from app.crud import time_slot as time_slot_crud
+from app.crud.pagination import read_page
 from app.database import get_db
+from app.models.exam import Exam
+from app.models.patrol_teacher import PatrolTeacher
 from app.models.exam_period import ExamPeriod
 from app.models.time_slot import TimeSlot
 from app.schemas.time_slot import TimeSlotResponse
@@ -62,23 +65,44 @@ async def list_time_slots(
     db: AsyncSession = Depends(get_db),
     day_of_week: int | None = Query(None, ge=1, le=5, description="按星期过滤"),
     period_id: int | None = Query(None, description="考试批次"),
+    skip: int = Query(0, ge=0),
+    limit: int | None = Query(None, ge=1, le=10000, description="省略时不限制条数"),
+    search: str | None = Query(None, description="按日期、星期、节次或时间搜索"),
+    templates_only: bool = Query(False, description="仅查询无日期周模板"),
 ) -> dict:
-    """获取时段列表 (含占用状态)"""
-    period = await resolve_period(db, period_id)
+    """获取时段列表 (含占用状态)，兼容原有按批次取完整日历的请求。"""
+    if templates_only and period_id is not None:
+        raise HTTPException(422, "仅查周模板时无需指定考试批次。")
+    period = None if templates_only else await resolve_period(db, period_id)
     query = (
         select(TimeSlot)
         .where(_in_period(period))
         .options(
-            selectinload(TimeSlot.exams),
-            selectinload(TimeSlot.patrol_teachers),
+            selectinload(TimeSlot.exams).load_only(Exam.id),
+            selectinload(TimeSlot.patrol_teachers).load_only(PatrolTeacher.id),
         )
     )
 
     if day_of_week:
         query = query.where(TimeSlot.day_of_week == day_of_week)
 
-    result = await db.execute(query.order_by(TimeSlot.id))
-    items = result.scalars().all()
+    if templates_only:
+        query = query.where(TimeSlot.exam_date.is_(None))
+    if search:
+        term = f"%{search}%"
+        days = [day for day, name in DAY_NAMES.items() if search in name]
+        query = query.where(
+            or_(
+                cast(TimeSlot.exam_date, String).ilike(term),
+                TimeSlot.day_of_week.in_(days),
+                TimeSlot.slot_code.ilike(term),
+                TimeSlot.start_time.ilike(term),
+                TimeSlot.end_time.ilike(term),
+                TimeSlot.exam_date.is_(None) if search in "模板" else False,
+            )
+        )
+
+    total, _, items = await read_page(db, query, TimeSlot.id, skip, limit, False)
 
     data_items = []
     for ts in items:
@@ -96,7 +120,7 @@ async def list_time_slots(
         "message": "success",
         "data": {
             "period_id": period.id if period else None,
-            "total": len(data_items),
+            "total": total,
             "items": data_items,
         },
     }

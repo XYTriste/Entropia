@@ -18,7 +18,10 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.crud import teacher as teacher_crud
+from app.crud.pagination import read_page
 from app.database import get_db
+from app.schemas.base_pages import PageWithStats
+from app.schemas.responses import Result
 from app.models.teacher import Teacher, TeacherType
 from app.models.exam import Exam
 from app.models.exam_teacher import ExamTeacher
@@ -34,7 +37,7 @@ router = APIRouter()
 # ---------- 列表 (支持分页、搜索、按类型过滤) ----------
 
 
-@router.get("/", response_model=dict)
+@router.get("/", response_model=Result[PageWithStats[TeacherResponse]])
 async def list_teachers(
     db: AsyncSession = Depends(get_db),
     skip: int = Query(0, ge=0, description="跳过记录数"),
@@ -55,23 +58,18 @@ async def list_teachers(
     if is_active is not None:
         query = query.where(Teacher.is_active == is_active)
 
-    # 总数
-    count_query = select(func.count()).select_from(query.subquery())
-    count_result = await db.execute(count_query)
-    total = count_result.scalar_one() or 0
-
-    # 分页数据（all=true 时忽略分页）
-    if not all:
-        query = query.offset(skip).limit(limit)
-    query = query.order_by(Teacher.id)
-    result = await db.execute(query)
-    items = result.scalars().all()
+    total, stats, items = await read_page(
+        db, query, Teacher.id, skip, limit, all,
+        full_time=func.count().filter(Teacher.teacher_type == TeacherType.FULL_TIME),
+        part_time=func.count().filter(Teacher.teacher_type == TeacherType.PART_TIME),
+    )
 
     return {
         "code": 0,
         "message": "success",
         "data": {
             "total": total,
+            "stats": stats,
             "items": [TeacherResponse.model_validate(t).model_dump() for t in items],
             "skip": skip,
             "limit": limit,

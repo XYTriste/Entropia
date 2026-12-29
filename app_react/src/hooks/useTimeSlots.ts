@@ -11,9 +11,9 @@ const keys = {
   lists: () => ['timeSlots', 'list'] as const,
 }
 
-export function usePeriodSelection() {
+export function usePeriodSelection(enabled = true) {
   const [choice, selectPeriod] = useState<number>()
-  const query = useQuery({ queryKey: ['timeSlots', 'periods'], queryFn: api.getPeriods })
+  const query = useQuery({ queryKey: ['timeSlots', 'periods'], queryFn: api.getPeriods, enabled })
   const periods = query.data ?? []
   const period = choice === undefined
     ? (periods.length === 1 ? periods[0] : undefined)

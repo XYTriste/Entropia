@@ -1,32 +1,31 @@
 import { useState } from 'react';
-import type { Class, Course, TimeSlot } from '@/types';
+import type { Course, TimeSlot } from '@/types';
+import type { ClassChoice } from '@/api/basePage';
+import { CourseClassPicker } from './RelationPicker';
 import { templateOptions, weekdays } from './courseForm';
 
 interface Props {
   course?: Course;
-  classes: Class[];
+  classes: ClassChoice[];
   slots: TimeSlot[];
-  classesStatus: 'pending' | 'success' | 'error';
+  onSelectClasses: (classes: ClassChoice[]) => void;
   slotsStatus: 'pending' | 'success' | 'error';
 }
 
 const field = 'block w-full mt-1 rounded-xl px-3 py-2 bg-white/80 dark:bg-[#21262D] border border-slate-400/30';
 const caption = 'block text-sm font-medium text-[#525D6B] dark:text-[#C9D1D9]';
 
-export default function CourseFields({ course, classes, slots, classesStatus, slotsStatus }: Props) {
+export default function CourseFields({ course, classes, slots, onSelectClasses, slotsStatus }: Props) {
   const [type, setType] = useState(course?.course_type ?? 'major');
   const [ab, setAb] = useState(course?.needs_ab ?? false);
   const [day, setDay] = useState(course?.dept_assigned_date ?? 0);
   const [slotId, setSlotId] = useState(String(course?.dept_assigned_time_slot_id ?? ''));
-  const [search, setSearch] = useState('');
-  const [selected, setSelected] = useState<number[]>([]);
   const templates = templateOptions(slots, day, ab);
   const previous = course?.course_type === 'public' && course.dept_assigned_date === day &&
     !!day && course.needs_ab === ab && !!course.dept_assigned_time_slot_id &&
     !templates.some(t => t.id === course.dept_assigned_time_slot_id);
   const value = previous && slotId === String(course.dept_assigned_time_slot_id)
     ? 'unchanged' : slotId;
-  const query = search.trim().toLowerCase();
 
   return <>
     <label className={caption}>课程名称
@@ -76,26 +75,13 @@ export default function CourseFields({ course, classes, slots, classesStatus, sl
       </div>
     </>}
     <fieldset className="min-w-0 text-sm">
-      <legend className="font-medium mb-1">关联班级{!course && '（已选 ' + selected.length + ' 个）'}</legend>
+      <legend className="font-medium mb-1">关联班级{!course && '（已选 ' + classes.length + ' 个）'}</legend>
       {course ? <div className="text-sm">
         <p className="max-h-28 overflow-y-auto">{course.linked_classes?.map(c =>
           (c.class_name || '#' + c.class_id) + '（' + c.grade + ' 年级）').join('、') || '暂无关联班级'}</p>
         <p className="mt-2 text-xs text-slate-500 dark:text-slate-300">当前接口不能一次替换班级关联，此处只读，保存将保留原关联。</p>
-      </div> : classesStatus !== 'success' ?
-        <p role="status">{classesStatus === 'error' ? '班级读取失败，请关闭后重试。' : '正在读取班级…'}</p> :
-        !classes.length ? <p>请先在班级页新增班级。</p> : <>
-          {classes.length > 5 && <input className={field} aria-label="筛选关联班级" placeholder="按班级或专业筛选"
-            value={search} onChange={event => setSearch(event.target.value)} />}
-          <div className="max-h-40 overflow-y-auto rounded-xl border border-slate-400/30 mt-2 p-2">
-            {classes.map(c => {
-              const label = [c.name, c.major_name, c.grade + ' 年级', c.student_count + ' 人'].filter(Boolean).join(' · ');
-              return <label key={c.id} className={label.toLowerCase().includes(query) ? 'flex gap-2 items-center p-1 cursor-pointer' : 'hidden'}>
-                <input type="checkbox" name="class_ids" value={c.id} checked={selected.includes(c.id)}
-                  onChange={event => setSelected(event.target.checked ? [...selected, c.id] : selected.filter(id => id !== c.id))} />
-                {label}
-              </label>;
-            })}
-          </div>
+      </div> : <>
+          <CourseClassPicker selected={classes} onChange={onSelectClasses} />
           <p className="text-xs mt-2 text-slate-500 dark:text-slate-300">
             {ab ? 'AB 卷需至少两个班级。' : '至少选一个班级。'}保存后此处只能查看关联。
           </p>

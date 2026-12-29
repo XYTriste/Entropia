@@ -15,7 +15,8 @@ const { outputFiles } = buildSync({
       export * from './api/importExport';
       export { listedCourses } from './api/results';
       export { createCourse, updateCourse } from './api/courses';
-      export { getTimeSlots } from './api/timeSlots';
+      export { getTimeSlots, getTemplates } from './api/timeSlots';
+      export { getBasePage, pageKey } from './api/basePage';
       export { courseRequest } from './components/courseForm';
       export { default as CourseFields } from './components/CourseFields';
       export { getAuditLogs } from './api/auditLogs';
@@ -198,6 +199,42 @@ test('审计记录按服务端筛选和分页读取，不生成模拟记录', as
   assert.equal(io.requests[0].url, '/audit-logs/');
   assert.deepEqual({ ...io.requests[0].params }, params);
   assert.deepEqual(data.items, []);
+});
+
+test('七种资料分页只请求目标页，搜索及批次纳入缓存键，保留整组统计', async () => {
+  const result = { total: 1000, items: [{ id: 41 }], stats: { full_time: 620 } };
+  const io = setup(() => ({ code: 0, data: result }));
+  const signal = new AbortController().signal;
+  for (const tab of ['teachers', 'classrooms', 'students', 'majors', 'classes', 'courses', 'time-slots']) {
+    const [prefix, kind, params] = io.pageKey(tab, 5, '  搜索词  ', 13);
+    assert.equal(prefix, tab === 'time-slots' ? 'timeSlots' : tab);
+    assert.equal(kind, 'page');
+    const page = await io.getBasePage(tab, params, signal);
+    assert.deepEqual(page, result);
+    const request = io.requests.at(-1);
+    assert.equal(request.url, '/' + tab + '/');
+    assert.equal(request.signal, signal);
+    assert.deepEqual({ ...request.params }, {
+      skip: 40, limit: 10, search: '搜索词',
+      ...(tab === 'time-slots' && {period_id: 13}),
+      ...(tab === 'classes' && {include_major: true}),
+    });
+  }
+  assert.equal(io.requests.length, 7);
+  assert.deepEqual({ ...io.pageKey('classes', 1, '  ')[2] }, {skip: 0, limit: 10});
+  assert.notDeepEqual(io.pageKey('time-slots', 1, '', 13), io.pageKey('time-slots', 1, '', 14));
+});
+
+test('课程编辑仅请求周模板，已取消的分页请求不会发往服务端', async () => {
+  const io = setup(() => ({code: 0, data: {items: []}}));
+  const controller = new AbortController();
+  await io.getTemplates(controller.signal);
+  assert.equal(io.requests[0].url, '/time-slots/');
+  assert.deepEqual({ ...io.requests[0].params }, {templates_only: true});
+  controller.abort();
+  await assert.rejects(io.getBasePage('teachers', io.pageKey('teachers', 1, '')[2],
+    controller.signal), {code: 'ERR_CANCELED'});
+  assert.equal(io.requests.length, 1);
 });
 
 const classes = [

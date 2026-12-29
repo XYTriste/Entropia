@@ -31,6 +31,7 @@ for settings_class in (Settings, AISettings):
 from app.main import app
 from app.config import get_settings
 from scripts.create_account import issue_account
+from tests.task_client import TaskClient
 from app.database import get_db
 from app.models import (
     Teacher,
@@ -92,8 +93,7 @@ TIME_SLOTS = [
 
 @pytest.fixture(autouse=True)
 def isolate_runtime_state(monkeypatch):
-    """隔离排考任务和调试日志，避免污染下一用例与本地日志。"""
-    monkeypatch.setattr("app.routers.scheduler._scheduler_jobs", {})
+    """任务随数据库隔离，关闭本地调试日志。"""
     monkeypatch.setattr("app.engine.scheduler_logger.log_exam_allocation", lambda *a, **kw: None)
 
 
@@ -146,7 +146,8 @@ async def client(db_session, monkeypatch, access_codes) -> AsyncGenerator[AsyncC
             raise
 
     monkeypatch.setitem(app.dependency_overrides, get_db, override_get_db)
-    async with AsyncClient(
+    async with TaskClient(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False, autoflush=False),
         transport=ASGITransport(app=app), base_url="http://test", auth=access_codes["admin"]
     ) as ac:
         yield ac

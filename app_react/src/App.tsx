@@ -1,12 +1,14 @@
+import { lazy } from 'react';
 import { Routes, Route, Navigate, Link } from 'react-router-dom';
 import Layout from '@/components/Layout';
-import DashboardView from '@/pages/DashboardView';
-import BaseDataView from '@/pages/BaseDataView';
-import SchedulerView from '@/pages/SchedulerView';
-import ResultsView from '@/pages/ResultsView';
 import { useAccess } from '@/components/SessionGate';
-import ImportExportView from '@/pages/ImportExportView';
-import AuditLogsView from '@/pages/AuditLogsView';
+
+const DashboardView = lazy(() => import('@/pages/DashboardView'));
+const BaseDataView = lazy(() => import('@/pages/BaseDataView'));
+const SchedulerView = lazy(() => import('@/pages/SchedulerView'));
+const ResultsView = lazy(() => import('@/pages/ResultsView'));
+const ImportExportView = lazy(() => import('@/pages/ImportExportView'));
+const AuditLogsView = lazy(() => import('@/pages/AuditLogsView'));
 
 function ReadOnly({ message }: { message: string }) {
   return (

@@ -51,7 +51,7 @@ async def calendar(client, start):
 
 
 async def generate(client, **body):
-    response = await client.post("/api/scheduler/run", json=body)
+    response = await client.generate(body)
     assert response.status_code == 200, response.text
     job = response.json()["data"]
     assert job["status"] == "completed", job

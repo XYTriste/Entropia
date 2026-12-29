@@ -10,33 +10,49 @@ import type { GetJSON, PostJSON, Schema } from './contract';
 export type SchedulerRunRequest = Schema['ScheduleRunRequest'];
 export type SchedulerRunResponse = Schema['ScheduleJob'];
 
-export interface SchedulerProgress {
-  progress: number;
-  current_step: string;
-  logs: string[];
-  exam_count?: number;
-  conflict_count?: number;
+export function activeJob(job?: SchedulerRunResponse | null) {
+  return job?.status === 'pending' || job?.status === 'running';
 }
 
-// SSE 进度回调类型
-export type ProgressCallback = (progress: SchedulerProgress) => void;
+/** 同一次提交及其重试使用同一编号。服务端按当前账号校验编号和请求内容。 */
+export function scheduleRequest(payload: SchedulerRunRequest): SchedulerRunRequest {
+  const key = crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    n => n.toString(16).padStart(2, '0')).join('');
+  return { ...payload, request_key: key };
+}
 
-/**
- * 启动排考
- */
+function checkedJob(job: SchedulerRunResponse, expectedId?: string) {
+  if (!job?.job_id || (expectedId && expectedId !== job.job_id) || typeof job.stage !== 'string' ||
+      !Number.isFinite(job.progress) || job.progress < 0 || job.progress > 100 ||
+      !['pending', 'running', 'failed', 'completed', 'completed_with_violations', 'cancelled', 'timed_out'].includes(job.status) ||
+      ((job.status === 'completed' || job.status === 'completed_with_violations') && !job.result)) {
+    throw new Error('排考任务响应不完整，请重新核对任务状态。');
+  }
+  return job;
+}
+
 export async function runScheduler(payload: SchedulerRunRequest): Promise<SchedulerRunResponse> {
-  const { data } = await apiClient.post<PostJSON<'/api/scheduler/run'>>('/scheduler/run', payload, {
-    timeout: 330_000,
-  });
-  return data.data;
+  const { data } = await apiClient.post<PostJSON<'/api/scheduler/run'>>('/scheduler/run', payload);
+  return checkedJob(data.data);
 }
 
-/**
- * 获取排考状态（轮询）
- */
-export async function getSchedulerStatus(jobId: string): Promise<SchedulerRunResponse> {
-  const { data } = await apiClient.get<GetJSON<'/api/scheduler/status/{job_id}'>>(`/scheduler/status/${jobId}`);
-  return data.data;
+export async function getLatestJob(signal?: AbortSignal) {
+  const { data } = await apiClient.get<GetJSON<'/api/scheduler/latest'>>('/scheduler/latest', { signal });
+  return data.data === null ? null : checkedJob(data.data);
+}
+
+export async function getSchedulerStatus(jobId: string, signal?: AbortSignal) {
+  const { data } = await apiClient.get<GetJSON<'/api/scheduler/status/{job_id}'>>(
+    `/scheduler/status/${encodeURIComponent(jobId)}`, { signal }
+  );
+  return checkedJob(data.data, jobId);
+}
+
+export async function cancelScheduler(jobId: string) {
+  const { data } = await apiClient.post<PostJSON<'/api/scheduler/cancel/{job_id}'>>(
+    `/scheduler/cancel/${encodeURIComponent(jobId)}`
+  );
+  return checkedJob(data.data, jobId);
 }
 
 /**

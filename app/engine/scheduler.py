@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from datetime import date
 from time import monotonic
 
@@ -69,9 +70,12 @@ class SchedulingEngine:
         exam_start_date: date | None = None,
         exam_weeks: int = 1,
         retained_exams: list[Exam] | None = None,
+        progress: Callable[[int, str], None] | None = None,
     ) -> SchedulingResult:
         """本次范围内生成草稿。最终明细是校验与摘要共同使用的唯一结果。"""
         start = monotonic()
+        if progress:
+            progress(15, "正在安排课程和考场")
         max_days = self.effective_max_days(time_slots)
         planner = CoursePlanner(
             time_slots=time_slots,
@@ -100,7 +104,9 @@ class SchedulingEngine:
                 )
             ]
         else:
-            exams, issues = planner.plan(courses, retained_exams)
+            exams, issues = planner.plan(courses, retained_exams, progress=progress)
+        if progress:
+            progress(55, "正在分配固定监考与巡考")
         patrols, errors = assign_staff(
             exams=exams,
             teachers=sorted(teachers, key=lambda t: t.id),
@@ -114,6 +120,8 @@ class SchedulingEngine:
             enable_day_continuity_constraint=self.enable_day_continuity_constraint,
         )
         issues.extend(errors)
+        if progress:
+            progress(85, "正在独立核验排考硬约束")
         report = validate_schedule(
             courses=courses,
             classrooms=classrooms,

@@ -18,7 +18,7 @@ type CourseRequest = { mode: 'create'; payload: CourseCreate } |
   { mode: 'update'; id: number; payload: CourseUpdate };
 
 export function courseRequest(
-  fields: FormData, classes: Class[], slots: TimeSlot[], existing?: Course,
+  fields: FormData, classes: Pick<Class, 'id' | 'grade'>[], slots: TimeSlot[], existing?: Course,
 ): CourseRequest {
   const name = String(fields.get('name') || '').trim();
   if (!name || name.length > 100) throw new Error('请填写 1 至 100 个字符的课程名称。');

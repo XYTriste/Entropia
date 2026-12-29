@@ -74,7 +74,7 @@ async def publish(client, db, *, parallel=False, limit=1, teacher_count=14):
         await client.post("/api/time-slots/generate", json={"start_date": "2026-06-01", "weeks": 1})
     )
     assert generated["total"] == 20
-    job = data(await client.post("/api/scheduler/run", json={}))
+    job = data(await client.generate({}))
     assert job["status"] == "completed", job
     version_id = job["result"]["version_id"]
     active = data(

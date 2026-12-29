@@ -1,5 +1,6 @@
 // 由 tests/test_browser.py 启动，只连接该用例的临时 HTTP 服务。
 import { chromium } from 'playwright-core';
+import { checkBasePages } from './check-base-pages.mjs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
@@ -37,7 +38,7 @@ try {
     const response = page.waitForResponse(r => new URL(r.url()).pathname === '/api/' + path
       && r.request().method() === 'POST');
     const [res] = await Promise.all([response, control.click()]);
-    assert.equal(res.status(), 200, path);
+    assert.equal(res.status(), path === 'scheduler/run' ? 202 : 200, path);
     return (await res.json()).data;
   }
 
@@ -58,13 +59,30 @@ try {
   assert.equal(written.success_count, 12);
   await page.getByText(/已导入 12 行/).first().waitFor();
 
-  if (!legacy) {
-    await page.goto('/base-data');
+  if (legacy) {
+    await openPage('base-data', 'baseData');
+    await page.locator('#baseDataTable').getByText('验收教师0').waitFor();
+    await page.locator('#baseDataSubTabs [data-type="timeSlots"]').click();
+    const info = page.locator('#baseDataPaginationInfo');
+    await info.filter({hasText: /共 20 条/}).waitFor();
+    await page.locator('#baseDataPageSize').selectOption('10');
+    await info.filter({hasText: /显示 1-10 条/}).waitFor();
+    await page.locator('#baseDataPagination').getByRole('button', {name: '2', exact:true}).click();
+    await info.filter({hasText: /显示 11-20 条/}).waitFor();
+    await page.locator('#baseDataSearch').fill('周二');
+    await page.locator('#page-baseData').getByRole('button', {name: /搜索/}).click();
+    await info.filter({hasText: /显示 1-4 条，共 4 条/}).waitFor();
+    await page.locator('#baseDataSubTabs [data-type="students"]').click();
+    await page.locator('#baseDataTable').getByText('STU000001').waitFor();
+  } else {
+    await checkBasePages(page);
     await page.getByText('课程', {exact:true}).first().click();
     await button('新增').click();
     const dialog = page.getByRole('dialog', {name:'新增课程'});
     await dialog.getByLabel('课程名称').fill('验收专业课');
     await dialog.getByRole('checkbox', {name:/计算机科学与技术大一1班/}).check();
+    await dialog.getByLabel('筛选关联班级').fill('无此班级');
+    await dialog.getByText('未找到匹配项。').waitFor();
     const course = await post('courses/', dialog.getByRole('button', {name:'确定'}));
     assert.equal(course.course_type, 'major');
     await page.locator('tbody').getByText('验收专业课').first().waitFor();
@@ -78,10 +96,46 @@ try {
   if (legacy) {
     await page.locator('#periodSummary').filter({hasText:/40 个考试时段/}).waitFor();
     await page.locator('#schedulerCourseList .course-checkbox').first().check();
+  } else {
+    const days = page.locator('select').filter({ has: page.getByText('4 天', {exact: true}) });
+    await days.selectOption('4');
+    const saved = page.waitForResponse(r => r.request().method() === 'PUT'
+      && new URL(r.url()).pathname === '/api/scheduler/config');
+    await button('保存配置').click();
+    const configResponse = await saved;
+    assert.equal(configResponse.status(), 200);
+    assert.equal((await configResponse.json()).data.max_days, 4);
+    await page.getByText('配置已保存', {exact: true}).first().waitFor();
+    assert.equal(await days.inputValue(), '4');
   }
   const run = legacy ? page.locator('#btnStartScheduler') : button('生成排考草稿');
-  const job = await post('scheduler/run', run);
-  assert.equal(job.status, 'completed');
+  const first = await post('scheduler/run', run);
+  assert.equal(first.status, 'pending');
+  assert.equal(first.result, null);
+  await page.locator('progress[aria-label="排考进度"][value="10"]').waitFor();
+  await page.reload();
+  await page.getByText(first.job_id, {exact:false}).first().waitFor();
+  if (!legacy) {
+    await page.locator('select:has(option:checked)').filter({
+      has: page.locator('option:checked', {hasText: '4 天'}),
+    }).waitFor();
+  }
+  const cancelled = await post('scheduler/cancel/' + first.job_id, button('取消排考'));
+  assert.equal(cancelled.status, 'cancelled');
+  await page.getByText(/任务已取消/).first().waitFor();
+  if (legacy) await page.locator('#schedulerCourseList .course-checkbox').first().check();
+  const queued = await post('scheduler/run', run);
+  assert.notEqual(queued.request_key, first.request_key);
+  assert.notEqual(queued.job_id, first.job_id);
+  const response = await page.waitForResponse(async res => {
+    const path = new URL(res.url()).pathname;
+    if (path !== '/api/scheduler/status/' + queued.job_id && path !== '/api/scheduler/latest') return false;
+    const data = (await res.json()).data;
+    return data?.job_id === queued.job_id && !['pending', 'running'].includes(data.status);
+  }, {timeout: 30000});
+  const job = (await response.json()).data;
+  assert.equal(job.status, 'completed', job.error);
+  await page.locator('progress[aria-label="排考进度"][value="100"]').waitFor();
   assert.equal(job.result.publishable, true);
   assert.equal(job.result.exams_scheduled, legacy ? 1 : 2);
   const vid = job.result.version_id;

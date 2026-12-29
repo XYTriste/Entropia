@@ -1,6 +1,6 @@
 # =============================================
 # 考试排考系统 - Docker Compose 编排文件
-# 服务链：PostgreSQL -> FastAPI API -> Nginx
+# API 和后台排考进程共享 PostgreSQL，Nginx 提供页面和反向代理。
 # =============================================
 
 x-database: &database
@@ -81,6 +81,29 @@ services:
       timeout: 10s
       retries: 3
       start_period: 30s
+    networks:
+      - scheduler-network
+
+  worker:
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
+    init: true
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      <<: *database
+      SCHEDULER_DATABASE_HOST: db
+      SCHEDULER_DATABASE_PORT: "5432"
+      PYTHONDONTWRITEBYTECODE: "1"
+    command: ["python", "-m", "scripts.schedule_worker"]
+    # 镜像自带的 HTTP 端口属于 API，后台进程没有监听端口。
+    healthcheck:
+      disable: true
     networks:
       - scheduler-network
 

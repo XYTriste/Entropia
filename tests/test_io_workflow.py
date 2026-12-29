@@ -44,7 +44,7 @@ async def test_template_to_archived_reports(client, db_session, sample_time_slot
 
     async def draft(fixed):
         job = (
-            await client.post("/api/scheduler/run", json={"fixed_teachers_per_room": fixed})
+            await client.generate({"fixed_teachers_per_room": fixed})
         ).json()["data"]
         assert job["status"] == "completed", job
         return job["result"]["version_id"]

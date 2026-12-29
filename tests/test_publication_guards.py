@@ -255,8 +255,8 @@ async def test_recheck_inputs_before_saving_draft(client, db_session, full_input
         assert exclusive
         await db.execute(delete(CourseClass).execution_options(synchronize_session=False))
 
-    monkeypatch.setattr("app.routers.scheduler.lock_schedule_inputs", remove_links)
-    response = await client.post("/api/scheduler/run", json={})
+    monkeypatch.setattr("app.services.schedule_worker.lock_schedule_inputs", remove_links)
+    response = await client.generate({})
     assert response.status_code == 200
     job = response.json()["data"]
     assert job["status"] == "failed"
@@ -265,7 +265,7 @@ async def test_recheck_inputs_before_saving_draft(client, db_session, full_input
 
 
 async def test_full_run_stays_draft(client, db_session, full_inputs):
-    response = await client.post("/api/scheduler/run", json={})
+    response = await client.generate({})
     assert response.status_code == 200
     job = response.json()["data"]
     assert job["status"] == "completed", job
@@ -290,7 +290,7 @@ async def test_do_not_use_old_dates_or_empty_filter(
     client, db_session, full_inputs, request_body, message
 ):
     before = await records(db_session)
-    job = (await client.post("/api/scheduler/run", json=request_body)).json()["data"]
+    job = (await client.generate(request_body)).json()["data"]
     assert job["status"] == "failed" and message in job["error"]
     assert await records(db_session) == before
 
@@ -304,13 +304,13 @@ async def test_do_not_accept_incomplete_calendar_with_correct_row_count(
     # 重复节次已受唯一索引保护。另造一个不会触发唯一异常的错位节次。
     slot.slot_code = "T5"
     await db_session.commit()
-    job = (await client.post("/api/scheduler/run", json={})).json()["data"]
+    job = (await client.generate({})).json()["data"]
     assert job["status"] == "failed" and "重复" in job["error"]
     assert await db_session.scalar(select(ScheduleVersion.id)) is None
 
 
 async def test_cannot_keep_validation_after_snapshot_edit(client, db_session, full_inputs):
-    result = (await client.post("/api/scheduler/run", json={})).json()["data"]["result"]
+    result = (await client.generate({})).json()["data"]["result"]
     version = await db_session.get(ScheduleVersion, result["version_id"])
     snapshot = json.loads(version.data_snapshot)
     assert snapshot["validation"]["valid"]
@@ -326,7 +326,7 @@ async def test_cannot_keep_validation_after_snapshot_edit(client, db_session, fu
 async def test_failed_draft_reports_deficit_without_writing_exams(client, db_session, full_inputs):
     await db_session.execute(update(Teacher).values(is_active=False))
     await db_session.commit()
-    job = (await client.post("/api/scheduler/run", json={})).json()["data"]
+    job = (await client.generate({})).json()["data"]
     assert job["status"] == "completed_with_violations", job
     result = job["result"]
     assert result["validation_status"] == "failed"
@@ -354,7 +354,7 @@ async def test_reject_incomplete_course_selection(client, db_session, full_input
     db_session.add(other)
     await db_session.commit()
     ids = [course.id, {"duplicate": course.id, "unknown": 777, "inactive": other.id}[extra]]
-    job = (await client.post("/api/scheduler/run", json={"course_ids": ids})).json()["data"]
+    job = (await client.generate({"course_ids": ids})).json()["data"]
     assert job["status"] == "failed" and "所选课程" in job["error"]
     assert await db_session.scalar(select(ScheduleVersion.id)) is None
 
@@ -376,8 +376,8 @@ async def test_input_changed_while_solving(
             update(model).values(**change).execution_options(synchronize_session=False)
         )
 
-    monkeypatch.setattr("app.routers.scheduler.lock_schedule_inputs", edit_input)
-    job = (await client.post("/api/scheduler/run", json={})).json()["data"]
+    monkeypatch.setattr("app.services.schedule_worker.lock_schedule_inputs", edit_input)
+    job = (await client.generate({})).json()["data"]
     assert job["status"] == "failed" and "变更" in job["error"]
     assert await db_session.scalar(select(ScheduleVersion.id)) is None
 
@@ -394,7 +394,7 @@ async def test_roster_used_in_validation_and_not_saved_in_draft(client, db_sessi
         ]
     )
     await db_session.commit()
-    result = (await client.post("/api/scheduler/run", json={})).json()["data"]["result"]
+    result = (await client.generate({})).json()["data"]["result"]
     assert result["validation_status"] == "failed"
     assert any(
         i["code"] == "HC-12" and i["actual"] == 1 and i["required"] == 2
@@ -409,9 +409,8 @@ async def test_strategy_and_applied_limits_captured_in_draft(client, db_session,
     response = await client.put("/api/scheduler/config", json=config)
     assert response.status_code == 200, response.text
     job = (
-        await client.post(
-            "/api/scheduler/run",
-            json={"strategy": "major_only", "fixed_teachers_per_room": 1, "max_days": 2},
+        await client.generate(
+            {"strategy": "major_only", "fixed_teachers_per_room": 1, "max_days": 2},
         )
     ).json()["data"]
     assert job["status"] == "completed", job
@@ -458,7 +457,7 @@ async def test_template_ab_maps_to_dated_pair_and_respects_weekday(client, db_se
     group = await db_session.scalar(select(Class).order_by(Class.id).offset(1))
     db_session.add(CourseClass(course_id=course.id, class_id=group.id, grade=group.grade))
     await db_session.commit()
-    job = (await client.post("/api/scheduler/run", json={"strategy": "public_only"})).json()["data"]
+    job = (await client.generate({"strategy": "public_only"})).json()["data"]
     assert job["status"] == "completed", job
     result = job["result"]
     assert result["validation_status"] == "passed" and result["exams_scheduled"] == 1
@@ -470,6 +469,6 @@ async def test_template_ab_maps_to_dated_pair_and_respects_weekday(client, db_se
     ]
     course.dept_assigned_date = 2
     await db_session.commit()
-    result = (await client.post("/api/scheduler/run", json={})).json()["data"]["result"]
+    result = (await client.generate({})).json()["data"]["result"]
     assert result["validation_status"] == "failed"
     assert result["validation"]["issues"][0]["code"] == "PUBLIC_SLOT_UNAVAILABLE"

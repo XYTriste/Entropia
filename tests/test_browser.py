@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import socket
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -11,12 +12,14 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import event
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import get_db
+from app.engine.solver_process import solve_isolated
 from app.main import app
-from app.models import Base
+from app.models import Base, ScheduleTask
+from app.services.schedule_worker import run_once
 from app.services.time_slot_templates import init_time_slots_sync
 from tests.io_sample import sample_workbook
 
@@ -50,6 +53,20 @@ async def test_browser_workflow(frontend, access_codes, monkeypatch, tmp_path):
     async with sessions.begin() as db:
         await db.run_sync(init_time_slots_sync)
 
+    async def controlled_solver(engine, arguments, progress):
+        # 首次领取后稳定停在求解前，供浏览器刷新和取消。第二次走真实子进程。
+        while True:
+            await progress()
+            await asyncio.sleep(0.1)
+
+    async def process_queue():
+        solver = controlled_solver
+        while True:
+            if await run_once(sessions, solver=solver):
+                solver = solve_isolated
+            else:
+                await asyncio.sleep(0.25)
+
     web = FastAPI()
     web.mount("/assets", StaticFiles(directory=dist / "assets"))
     web.mount("/images", StaticFiles(directory=dist / "images"))
@@ -65,6 +82,7 @@ async def test_browser_workflow(frontend, access_codes, monkeypatch, tmp_path):
         origin = f"http://127.0.0.1:{sock.getsockname()[1]}"
         server = uvicorn.Server(uvicorn.Config(web, log_level="error", access_log=False))
         serving = asyncio.create_task(server.serve(sockets=[sock]))
+        worker = asyncio.create_task(process_queue())
         try:
             async with asyncio.timeout(10):
                 while not server.started:
@@ -85,8 +103,19 @@ async def test_browser_workflow(frontend, access_codes, monkeypatch, tmp_path):
                 if runner.returncode is None:
                     runner.kill()
                     await runner.wait()
+            if worker.done():
+                await worker
             assert runner.returncode == 0
+            async with sessions() as db:
+                tasks = (await db.scalars(select(ScheduleTask).order_by(ScheduleTask.id))).all()
+                assert [t.status for t in tasks] == ["cancelled", "completed"]
+                assert tasks[0].result is None
         finally:
-            server.should_exit = True
-            await serving
-            await engine.dispose()
+            try:
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker
+            finally:
+                server.should_exit = True
+                await serving
+                await engine.dispose()

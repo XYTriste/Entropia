@@ -4,7 +4,7 @@
 
 ## 第一次使用
 
-1. 新库先按[迁移指南](migrations.md)建表。已有数据时，先备份并在隔离恢复副本上迁移到 `7e1f43d88b20`。不要直接用新服务写入尚未升级的数据库。
+1. 新库先按[迁移指南](migrations.md)建表。已有数据时，先备份并在隔离恢复副本上迁移到 `3c93963b39ea`。不要直接用新服务写入尚未升级的数据库。
 2. 核对课程和班级、学生人数、教师上限、教室和公共课指定时段。先生成周一开始的日历，再试排全部启用课程。新批次共用基础资料。指定旧批次真实时段的公共课不能自动改期，使用周模板的公共课才会映射到新批次的首周。
 3. 检查版本号、考试日期、试卷、考场、逐班人数、监考和巡考。先看 `validation_status`，再核对版本详情中的可执行操作及阻止原因。完成核对后由管理员填写理由并确认。
 4. 发布后核对现行考试总数、分班人数和教师场次。需要恢复时选择已归档的目标版本并执行回滚。切换到另一批次也会替换整份现行表。不会删除先前的日历或历史快照。
@@ -26,7 +26,7 @@ AB 两卷共同保留。锁定任一卷后，自动重排保留该门课的两�
 ## 接口和并发
 
 - `GET /api/time-slots/periods` 返回批次。通过 `POST /api/time-slots/generate` 提交 `start_date` 和 `weeks`。不同批次必须日期不重叠，管理员另建时显式传 `new_period=true`。相同日历复用原时段。
-- `POST /api/scheduler/run` 可指定 `period_id`。不指定时优先现行批次，没有生效版本时使用最早批次。省略 `course_ids` 或传空数组表示全选，再按 `strategy` 过滤。检查任务状态以及 `data.result`。
+- `POST /api/scheduler/run` 可指定 `period_id`。不指定时优先现行批次，没有生效版本时使用最早批次。省略 `course_ids` 或传空数组表示全选，再按 `strategy` 过滤。提交返回任务编号，按[后台任务接口](background-jobs.md)查询进度与 `data.result`。
 - `GET /api/scheduler/versions` 返回全局修订号 `data.revision`、活动版本编号 `data.active_version_id` 与版本列表，可按 `period_id` 过滤。通过 `GET /api/scheduler/versions/{id}` 核对完整快照、父版本、理由、操作者、调整差异及最新可执行操作。查询指定版本的考试明细可用 `GET /api/exams/?version_id={id}`。
 - 向 `POST /api/scheduler/apply/{id}` 或 `POST /api/scheduler/rollback/{id}` 提交**刚才核对的全局修订号**和 1–255 字的理由。不要使用批次编号、版本主键或草稿的 `base_revision` 替代当前修订号。
 
@@ -56,7 +56,7 @@ AB 两卷共同保留。锁定任一卷后，自动重排保留该门课的两�
 
 ## 版本和数据如何对账
 
-[输入读取](../app/services/schedule_inputs.py)固定当时的课程、班级人数、资源、时段和规则，班级成员只保留集合摘要。逐卷、考场、分班、监考、巡考和锁定信息保存在[版本快照](../app/services/version_snapshot.py)内。任务列表只在进程内保存，版本及调整历史持久化到数据库。
+[输入读取](../app/services/schedule_inputs.py)固定当时的课程、班级人数、资源、时段和规则，班级成员只保留集合摘要。逐卷、考场、分班、监考、巡考和锁定信息保存在[版本快照](../app/services/version_snapshot.py)内。任务、请求编号、版本及调整历史均持久化到数据库。保存草稿和任务完成状态共用一个事务。
 
 [版本服务](../app/services/versioning.py)先在写锁内比对当前版本与实表，再核查目标批次、实际资源和全部启用课程，重新执行[硬约束校验](scheduling-logic.md)。发布草稿要求其基础资料和规则仍然匹配。回滚与手调沿用目标版本当时的规则，仍要求资源和日历吻合。校验通过后，在同一事务中[重建现行明细并逐表复核](../app/services/current_schedule.py)，同时保存版本状态、指针和审计。固定岗按节计，巡考在同一实际日期的同一半天只计一次。
 

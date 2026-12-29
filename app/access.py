@@ -110,13 +110,15 @@ class BusinessRouter(APIRouter):
         exporting = path.startswith("/api/import-export/export/")
         if path.startswith(
             (
+                "/api/scheduler/run",
+                "/api/scheduler/cancel/",
                 "/api/scheduler/apply/",
                 "/api/scheduler/rollback/",
                 "/api/adjustments/",
                 "/api/transfer/",
             )
         ):
-            # 版本切换在同一事务内记录操作人、原因及前后版本。幂等重试不重复写入。
+            # 排考任务与版本切换自行在同一事务记录操作人及对象。幂等重试不重复写入。
             return super().add_api_route(path, endpoint, **kwargs)
         if not exporting and methods <= {"GET", "HEAD"}:
             return super().add_api_route(path, endpoint, **kwargs)
@@ -193,6 +195,7 @@ async def protect_current_schedule(request: Request, db: AsyncSession = Depends(
             "/api/teachers/",
             "/api/scheduler/versions",
             "/api/scheduler/status/",
+            "/api/scheduler/latest",
             "/api/time-slots/",
         )
     ):

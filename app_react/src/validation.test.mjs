@@ -1,6 +1,7 @@
 // 在 app_react 下执行 node --test src/validation.test.mjs，无需 API 或数据库。
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { webcrypto } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -39,7 +40,7 @@ const { EngineNotes, readDraftReview, changeRequest, courseScope, versionAction 
 const { adjustment, mayEdit, readManagedExams } = mod.exports;
 const { QueryClient, QueryClientProvider, SessionGate, VersionActions, PeriodPicker } = mod.exports;
 
-function legacyApp() {
+function legacyApp(options = {}) {
   const elements = {};
   const document = {
     addEventListener() {}, // 跳过页面初始化和登录。
@@ -61,7 +62,8 @@ function legacyApp() {
   };
   const js = readFileSync(new URL('../../app/static/js/app.js', import.meta.url), 'utf8');
   const app = runInNewContext(js + '\nApp', {
-    document, Option: class { constructor(text, value) { Object.assign(this, { text, value }); } },
+    document, crypto: webcrypto, AbortSignal, ...options,
+    Option: class { constructor(text, value) { Object.assign(this, { text, value }); } },
   });
   app.api.getList = async () => [];
   app.utils.showToast = () => {};
@@ -176,7 +178,7 @@ test('旧版按实际所选范围提交，直接显示任务返回的校验结�
   let request;
   app.api.post = async (url, body) => {
     request = { url, body };
-    return { data: { status: 'completed_with_violations', result: failed } };
+    return { data: { job_id: 'example', status: 'completed_with_violations', progress: 100, result: failed } };
   };
   await app.handlers.startScheduler();
   assert.equal(request.url, '/scheduler/run');
@@ -192,6 +194,85 @@ test('旧版按实际所选范围提交，直接显示任务返回的校验结�
   app.scheduler.courses.push({ id: 14 });
   await app.handlers.startScheduler();
   assert.deepEqual([...request.body.course_ids], [13]);
+});
+
+test('旧版排考刷新后恢复最近任务并显示真实进度，取消后的晚到请求不得覆盖终态', async () => {
+  const timers = new Map();
+  const { app, elements } = legacyApp({
+    setTimeout(callback, delay) { timers.set(callback, delay); return callback; },
+    clearTimeout(callback) { timers.delete(callback); },
+  });
+  app.currentPage = 'scheduler';
+  const base = { job_id: 'job-task', status: 'running', period_id: 19, stage: '排考中', progress: 12 };
+  const reads = [];
+  let finish;
+  app.api.get = async path => {
+    reads.push(path);
+    if (reads.length === 1) return { data: base };
+    if (reads.length === 2) throw new Error('无网络');
+    if (reads.length === 3) return { data: { ...base, progress: 49, stage: '分配固定监考' } };
+    return new Promise(resolve => { finish = resolve; });
+  };
+  const tick = async delay => {
+    const [callback] = timers.keys();
+    assert.equal(timers.size, 1);
+    assert.equal(timers.get(callback), delay);
+    return callback();
+  };
+  await app.scheduler.read();
+  assert.equal(reads[0], '/scheduler/latest');
+  assert.match(elements.schedulerTaskTitle.textContent, /批次 #19/);
+  assert.equal(elements.progressPercent.textContent, '12%');
+  assert.equal(elements.btnStartScheduler.disabled, true);
+  await tick(1500);
+  assert.match(elements.schedulerTaskWarning.textContent, /中断/);
+  assert.equal(elements.btnStartScheduler.disabled, true);
+  await tick(5000);
+  assert.equal(elements.progressPercent.textContent, '49%');
+  assert.match(elements.progressLabel.textContent, /分配固定监考/);
+  assert.equal(elements.btnStopScheduler.hidden, false);
+  const pending = tick(1500);
+  app.api.post = async path => {
+    assert.equal(path, '/scheduler/cancel/job-task');
+    return { data: { ...base, status: 'cancelled', stage: '已取消' } };
+  };
+  await app.handlers.stopScheduler();
+  finish({ data: base });
+  await pending;
+  assert.equal(timers.size, 0);
+  assert.ok(reads.slice(1).every(path => path === '/scheduler/status/job-task'));
+  assert.match(elements.progressLabel.textContent, /任务已取消/);
+  assert.equal(elements.btnStopScheduler.hidden, true);
+  assert.equal(elements.btnStartScheduler.disabled, false);
+});
+
+test('旧版排考重复点击只提交一次，丢失响应重用原编号，超时后可重新提交', async () => {
+  const { app, elements } = legacyApp();
+  elements.schedulerStrategy = { value: 'full' };
+  elements.schedulerPeriodSelect = { value: '3' };
+  app.scheduler.periods = [{ id: 3, start_date: '2026-06-01', weeks: 2 }];
+  app.scheduler.courses = [{ id: 55 }];
+  app.scheduler.selectedCourses.add('55');
+  const requests = [];
+  app.api.get = async () => ({ data: null });
+  app.api.post = async (url, body) => {
+    requests.push(body);
+    if (requests.length === 1) throw new Error('响应丢失');
+    return { data: { job_id: 'job', status: 'timed_out', progress: 24, stage: '任务超时' } };
+  };
+  await Promise.all([app.handlers.startScheduler(), app.handlers.startScheduler()]);
+  assert.equal(requests.length, 1);
+  assert.equal(elements.btnRetryScheduler.hidden, false);
+  assert.equal(elements.btnStartScheduler.disabled, true);
+  elements.schedulerStrategy.value = 'major_only';
+  await app.scheduler.retry();
+  assert.match(elements.progressLabel.textContent, /排考超时/);
+  assert.equal(elements.btnStartScheduler.disabled, false);
+  assert.equal(requests[1].strategy, 'full');
+  assert.ok(requests[0].request_key);
+  assert.equal(requests[0].request_key, requests[1].request_key);
+  await app.handlers.startScheduler();
+  assert.notEqual(requests[1].request_key, requests[2].request_key);
 });
 
 test('旧版切换报告时忽略较晚返回的上一个版本', async () => {

@@ -118,7 +118,21 @@ class JobResult(VersionSummary):
 
 class ScheduleJob(BaseModel):
     job_id: str
-    status: Literal["pending", "running", "failed", "completed", "completed_with_violations"]
+    request_key: str | None
+    status: Literal[
+        "pending",
+        "running",
+        "failed",
+        "completed",
+        "completed_with_violations",
+        "cancelled",
+        "timed_out",
+    ]
+    stage: str
+    progress: int
+    period_id: int | None
+    started_at: str | None
+    finished_at: str | None
     created_at: str
     result: JobResult | None
     error: str | None = None

@@ -18,7 +18,7 @@ def data(response):
 
 @pytest.fixture
 async def active(client, full_inputs):
-    job = data(await client.post("/api/scheduler/run", json={}))
+    job = data(await client.generate({}))
     assert job["status"] == "completed", job
     version = job["result"]["version_id"]
     assert data(await client.get("/api/kpi/"))["conflict_count"] is None
@@ -244,7 +244,7 @@ async def test_live_patrol_matrix_and_kpi_agree_with_two_week_publication(
         await db_session.flush()
         db_session.add(CourseClass(course_id=course.id, class_id=group.id, grade=group.grade))
     await db_session.commit()
-    job = data(await client.post("/api/scheduler/run", json={}))
+    job = data(await client.generate({}))
     assert job["status"] == "completed", job
     vid = job["result"]["version_id"]
     data(

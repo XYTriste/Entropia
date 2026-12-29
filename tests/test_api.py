@@ -551,7 +551,7 @@ class TestSchedulerAPI:
         )
         assert generated["total"] == 20
         job = response_data(
-            await client.post("/api/scheduler/run", json={"course_ids": [course.id]})
+            await client.generate({"course_ids": [course.id]})
         )
         assert job["status"] == "completed", job
         assert job["result"]["success"] is True
@@ -579,7 +579,7 @@ class TestSchedulerAPI:
     async def test_templates_alone_cannot_start(
         self, client, sample_courses, sample_classrooms
     ):
-        job = response_data(await client.post("/api/scheduler/run", json={}))
+        job = response_data(await client.generate({}))
         assert job["status"] == "failed"
         assert "时段" in job["error"]
 

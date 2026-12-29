@@ -30,7 +30,7 @@ docker compose version
 ### 2.1 先确认数据来源
 
 - **首次部署**时确认没有复用业务卷。当前 Compose 使用固定卷名 `exam-scheduler-postgres-data`。即使刚克隆代码，也可能连接已有数据库。
-- **升级已有系统**时，先停业务写入。可在原部署目录执行 `docker compose stop nginx api`，并确认没有其他写入程序。保留正在运行的数据库，完成[备份和独立恢复演练](docs/操作手册.md)后再更新代码、构建新镜像。先对恢复副本验证升级，再对原库重复已验证的步骤。
+- **升级已有系统**时，先停业务写入。先核对在途任务，待完成或明确取消后，在原部署目录执行 `docker compose stop nginx api`。若已有 worker 服务，再执行 `docker compose stop worker`。确认没有其他写入程序。保留正在运行的数据库，完成[备份和独立恢复演练](docs/操作手册.md)后再更新代码、构建新镜像。先对恢复副本验证升级，再对原库重复已验证的步骤。
 - 所有命令逐条执行。任何命令报错或目标库与预期不符时，停止后续步骤。不要删除数据卷、重置时段或手工改迁移版本。
 
 ### 2.2 只读检查目标库
@@ -39,7 +39,7 @@ docker compose version
 
 ```powershell
 docker compose config --quiet
-docker compose build api nginx
+docker compose build api worker nginx
 docker compose up -d --wait db
 docker compose run --rm --no-deps api python scripts/init_db.py --check
 ```
@@ -75,13 +75,13 @@ docker compose run --rm --no-deps api python -m alembic check
 ### 2.4 启动与验收
 
 ```powershell
-docker compose up -d api nginx
+docker compose up -d api worker nginx
 docker compose ps
 Invoke-RestMethod -Uri 'http://localhost/api/health'
 Start-Process 'http://localhost/api/time-slots/'
 ```
 
-等待 API 就绪后再发送请求。健康检查应返回 `status=ok`。时段接口会提示输入个人账号和访问码，响应中过滤 `exam_date` 为空的模板应有 20 项。升级旧库时已有日期时段另计。完成核验后再开放业务访问。
+等待 API 就绪后再发送请求。健康检查应返回 `status=ok`。时段接口会提示输入个人账号和访问码，响应中过滤 `exam_date` 为空的模板应有 20 项。升级旧库时已有日期时段另计。另查 `docker compose logs --tail 100 worker`，确认[排考后台进程](docs/background-jobs.md)已启动。完成核验后再开放业务访问。
 
 | 入口 | 默认地址 |
 | --- | --- |
@@ -100,7 +100,7 @@ Compose 由 Nginx 提供 React 构建产物，更新前端代码后要重新构�
 docker compose stop
 docker compose start
 docker compose ps
-docker compose logs --tail 100 api
+docker compose logs --tail 100 api worker
 ```
 
 依赖或配置改变后按第二节重新构建、核验并启动。请勿用清理数据卷的命令排查启动故障。
@@ -111,7 +111,7 @@ docker compose logs --tail 100 api
 
 首次录入可按专业、班级、学生、教师、教室、课程、课程班级关联的顺序进行。学生和课程班级关联需要已有班级，课程班级关联还需要已有课程。
 
-- 单条维护可在“基础数据”页面选择相应类型。
+- “基础数据”按页签加载当前页，使用搜索可在该类全部记录中查找。React 新增课程时可搜索多个班级并跨页选择。删除前请核对已选总数。
 - 批量导入时先下载模板、替换示例行并预检。全量模板需要七张非空表。核对有效行和警告后确认整批写入。若报告有错，先按工作表和单元格修订并重新预检。网络中断时先核对资料及审计再重试。见[导入说明](docs/data-io.md)。
 - 批量删除前核实选中范围和关联的考试、教师与班级。保留必要备份。
 
@@ -119,7 +119,7 @@ docker compose logs --tail 100 api
 
 1. **核对输入**。确认课程关联班级和人数、公共课指定日期与时段、AB 卷设置、启用的教室容量和可用监考教师。
 2. **检查考试日期**。在“自动排考”页选择考试周的第一个周一和 1–4 周的范围。首次生成时，每周产生 20 条带日期的时段。相同日历复用原时段，已有日期与请求不一致时会拒绝覆盖。补齐模板请按第二节操作。
-3. **选择排考范围**。`full` 包含公共课和专业课，`public_only` 仅公共课，`major_only` 仅专业课。选择课程和监考参数后开始排考。中断前端等待不保证后端已停止，请先查任务状态和版本记录，避免重复提交。
+3. **选择排考范围**。`full` 包含公共课和专业课，`public_only` 仅公共课，`major_only` 仅专业课。选择课程和监考参数后提交任务。刷新可恢复最近的任务进度。点击“取消排考”后核对返回状态。网络异常时先核对任务，必要时重试原请求。参见[状态与恢复流程](docs/background-jobs.md)。
 4. **审阅草稿**。核对版本号、排考范围、漏排课程、冲突、教师负荷和考试日期。查看[独立校验报告](docs/scheduling-logic.md)，依据对象编号、实际值和要求值排查错误。旧版和内容已变化的草稿会显示未校验。
 5. **核对并发布**。管理员可在核对完整草稿的批次、修订号、日期和确认范围后明确发布，填写操作理由。局部预览和未核实旧版本不能发布。切换、回滚和另建批次的步骤见[版本与撤销指南](docs/versioning.md)。
 

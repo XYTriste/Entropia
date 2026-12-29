@@ -467,6 +467,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/courses/assigned-slots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Assigned Slots
+         * @description 仅列出已启用且有指定时段的公共课，不加载排考和班级明细。
+         */
+        get: operations["assigned_slots_api_courses_assigned_slots_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/courses/{course_id}": {
         parameters: {
             query?: never;
@@ -1259,6 +1279,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/scheduler/cancel/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel Scheduler Job
+         * @description 取消自己的任务。管理员可取消其他人的任务，已结束的任务保持原状。
+         */
+        post: operations["cancel_scheduler_job_api_scheduler_cancel__job_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/scheduler/config": {
         parameters: {
             query?: never;
@@ -1276,6 +1316,26 @@ export interface paths {
          * @description 更新排考配置
          */
         put: operations["update_schedule_config_api_scheduler_config_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/scheduler/latest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Latest Scheduler Job
+         * @description 恢复登录账号自己的任务，优先返回仍在执行或排队的请求。
+         */
+        get: operations["latest_scheduler_job_api_scheduler_latest_get"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -1311,7 +1371,7 @@ export interface paths {
         put?: never;
         /**
          * Run Scheduler
-         * @description 生成完整版本或局部预览。历史实表不参与自动覆盖。
+         * @description 登记排考任务并返回任务号。后台只会生成草稿，发布仍需管理员确认。
          */
         post: operations["run_scheduler_api_scheduler_run_post"];
         delete?: never;
@@ -1565,7 +1625,7 @@ export interface paths {
         };
         /**
          * List Time Slots
-         * @description 获取时段列表 (含占用状态)
+         * @description 获取时段列表 (含占用状态)，兼容原有按批次取完整日历的请求。
          */
         get: operations["list_time_slots_api_time_slots__get"];
         put?: never;
@@ -1777,6 +1837,57 @@ export interface components {
             /** Balance */
             balance: string;
         };
+        /** AssignedSlot */
+        AssignedSlot: {
+            /** Dept Assigned Date */
+            dept_assigned_date: number;
+            /** Dept Assigned Time Slot Id */
+            dept_assigned_time_slot_id: number;
+            /** Id */
+            id: number;
+            /** Name */
+            name: string;
+            /** Needs Ab */
+            needs_ab: boolean;
+        };
+        /** AssignedSlotList */
+        AssignedSlotList: {
+            /** Items */
+            items: components["schemas"]["AssignedSlot"][];
+        };
+        /** BasePage[ClassListItem] */
+        BasePage_ClassListItem_: {
+            /** Items */
+            items: components["schemas"]["ClassListItem"][];
+            /** Limit */
+            limit: number;
+            /** Skip */
+            skip: number;
+            /** Total */
+            total: number;
+        };
+        /** BasePage[MajorResponse] */
+        BasePage_MajorResponse_: {
+            /** Items */
+            items: components["schemas"]["MajorResponse"][];
+            /** Limit */
+            limit: number;
+            /** Skip */
+            skip: number;
+            /** Total */
+            total: number;
+        };
+        /** BasePage[StudentListItem] */
+        BasePage_StudentListItem_: {
+            /** Items */
+            items: components["schemas"]["StudentListItem"][];
+            /** Limit */
+            limit: number;
+            /** Skip */
+            skip: number;
+            /** Total */
+            total: number;
+        };
         /** BatchClassScheduleResponse */
         BatchClassScheduleResponse: {
             /** Classes */
@@ -1957,6 +2068,38 @@ export interface components {
             /** Time Slot Id */
             time_slot_id: number | null;
         };
+        /** ClassListItem */
+        ClassListItem: {
+            /** Created At */
+            created_at?: string | null;
+            /**
+             * Grade
+             * @description 年级 (1=大一, 2=大二, 3=大三, 4=大四)
+             */
+            grade: number;
+            /** Id */
+            id: number;
+            /**
+             * Major Id
+             * @description 所属专业ID
+             */
+            major_id: number;
+            /** Major Name */
+            major_name: string | null;
+            /**
+             * Name
+             * @description 班级名称
+             */
+            name: string;
+            /**
+             * Student Count
+             * @description 学生人数
+             * @default 0
+             */
+            student_count?: number;
+            /** Updated At */
+            updated_at?: string | null;
+        };
         /** ClassScheduleResponse */
         ClassScheduleResponse: {
             /** Class Id */
@@ -2082,6 +2225,52 @@ export interface components {
                     [key: string]: components["schemas"]["ClassroomEvent"][];
                 };
             };
+        };
+        /**
+         * ClassroomResponse
+         * @description 教室响应模型
+         */
+        ClassroomResponse: {
+            /**
+             * Building
+             * @description 所在教学楼
+             * @default
+             */
+            building?: string;
+            /**
+             * Capacity
+             * @description 容纳人数
+             * @default 40
+             */
+            capacity?: number;
+            /** Created At */
+            created_at?: string | null;
+            /**
+             * Floor
+             * @description 所在楼层
+             * @default 1
+             */
+            floor?: number;
+            /** Id */
+            id: number;
+            /**
+             * Is Active
+             * @description 是否启用
+             * @default true
+             */
+            is_active?: boolean;
+            /**
+             * Name
+             * @description 教室名称
+             */
+            name: string;
+            /**
+             * @description 教室类型: regular(普通), lecture(阶梯)
+             * @default regular
+             */
+            room_type?: components["schemas"]["ClassroomType"];
+            /** Updated At */
+            updated_at?: string | null;
         };
         /**
          * ClassroomType
@@ -2218,6 +2407,102 @@ export interface components {
             exams: components["schemas"]["ExamDetail"][];
             /** Needs Ab */
             needs_ab: boolean;
+        };
+        /** CourseGroup */
+        CourseGroup: {
+            /**
+             * Class Id
+             * @description 班级ID
+             */
+            class_id: number;
+            /** Class Name */
+            class_name: string | null;
+            /**
+             * Grade
+             * @description 年级
+             */
+            grade: number;
+        };
+        /** CourseListItem */
+        CourseListItem: {
+            /** A Student Count */
+            a_student_count: number;
+            /** B Student Count */
+            b_student_count: number;
+            /**
+             * @description 课程类型: public(公共课), major(专业课)
+             * @default major
+             */
+            course_type?: components["schemas"]["CourseType"];
+            /** Created At */
+            created_at?: string | null;
+            /**
+             * Dept Assigned Date
+             * @description 公共课已分配日期 (1-5)
+             */
+            dept_assigned_date?: number | null;
+            /**
+             * Dept Assigned Time Slot Id
+             * @description 公共课已分配时段ID
+             */
+            dept_assigned_time_slot_id?: number | null;
+            /** Exam Count */
+            exam_count: number;
+            /** Id */
+            id: number;
+            /**
+             * Is Active
+             * @description 是否启用
+             * @default true
+             */
+            is_active?: boolean;
+            /** Linked Class Count */
+            linked_class_count: number;
+            /** Linked Classes */
+            linked_classes: components["schemas"]["CourseGroup"][];
+            /**
+             * Name
+             * @description 课程名称
+             */
+            name: string;
+            /**
+             * Needs Ab
+             * @description 是否需要分AB卷考试
+             * @default false
+             */
+            needs_ab?: boolean;
+            /**
+             * Schedule Status
+             * @enum {string}
+             */
+            schedule_status: "unscheduled" | "scheduled" | "partial";
+            /** Scheduled Class Count */
+            scheduled_class_count: number;
+            /** Scheduled Classes */
+            scheduled_classes: components["schemas"]["CourseGroup"][];
+            /** Scheduled Time Slots */
+            scheduled_time_slots: components["schemas"]["CourseSlot"][];
+            /** Student Count */
+            student_count: number;
+            /** Unscheduled Class Count */
+            unscheduled_class_count: number;
+            /** Unscheduled Classes */
+            unscheduled_classes: components["schemas"]["CourseGroup"][];
+            /** Updated At */
+            updated_at?: string | null;
+        };
+        /** CourseSlot */
+        CourseSlot: {
+            /** Day Name */
+            day_name: string;
+            /** Day Of Week */
+            day_of_week: number;
+            /** End Time */
+            end_time: string;
+            /** Start Time */
+            start_time: string;
+            /** Time Slot Id */
+            time_slot_id: number;
         };
         /**
          * CourseType
@@ -2609,6 +2894,23 @@ export interface components {
             name: string;
         };
         /**
+         * MajorResponse
+         * @description 专业响应模型
+         */
+        MajorResponse: {
+            /** Created At */
+            created_at?: string | null;
+            /** Id */
+            id: number;
+            /**
+             * Name
+             * @description 专业名称
+             */
+            name: string;
+            /** Updated At */
+            updated_at?: string | null;
+        };
+        /**
          * MajorUpdate
          * @description 更新专业请求模型
          */
@@ -2676,6 +2978,51 @@ export interface components {
                     [key: string]: components["schemas"]["OverviewExam"][];
                 };
             };
+        };
+        /** PageWithStats[ClassroomResponse] */
+        PageWithStats_ClassroomResponse_: {
+            /** Items */
+            items: components["schemas"]["ClassroomResponse"][];
+            /** Limit */
+            limit: number;
+            /** Skip */
+            skip: number;
+            /** Stats */
+            stats: {
+                [key: string]: number;
+            };
+            /** Total */
+            total: number;
+        };
+        /** PageWithStats[CourseListItem] */
+        PageWithStats_CourseListItem_: {
+            /** Items */
+            items: components["schemas"]["CourseListItem"][];
+            /** Limit */
+            limit: number;
+            /** Skip */
+            skip: number;
+            /** Stats */
+            stats: {
+                [key: string]: number;
+            };
+            /** Total */
+            total: number;
+        };
+        /** PageWithStats[TeacherResponse] */
+        PageWithStats_TeacherResponse_: {
+            /** Items */
+            items: components["schemas"]["TeacherResponse"][];
+            /** Limit */
+            limit: number;
+            /** Skip */
+            skip: number;
+            /** Stats */
+            stats: {
+                [key: string]: number;
+            };
+            /** Total */
+            total: number;
         };
         /**
          * PatrolEvent
@@ -2848,6 +3195,54 @@ export interface components {
             /** Start Time */
             start_time: string;
         };
+        /** Result[AssignedSlotList] */
+        Result_AssignedSlotList_: {
+            /**
+             * Code
+             * @constant
+             * @enum {integer}
+             */
+            code: 0;
+            data: components["schemas"]["AssignedSlotList"];
+            /** Message */
+            message: string;
+        };
+        /** Result[BasePage[ClassListItem]] */
+        Result_BasePage_ClassListItem__: {
+            /**
+             * Code
+             * @constant
+             * @enum {integer}
+             */
+            code: 0;
+            data: components["schemas"]["BasePage_ClassListItem_"];
+            /** Message */
+            message: string;
+        };
+        /** Result[BasePage[MajorResponse]] */
+        Result_BasePage_MajorResponse__: {
+            /**
+             * Code
+             * @constant
+             * @enum {integer}
+             */
+            code: 0;
+            data: components["schemas"]["BasePage_MajorResponse_"];
+            /** Message */
+            message: string;
+        };
+        /** Result[BasePage[StudentListItem]] */
+        Result_BasePage_StudentListItem__: {
+            /**
+             * Code
+             * @constant
+             * @enum {integer}
+             */
+            code: 0;
+            data: components["schemas"]["BasePage_StudentListItem_"];
+            /** Message */
+            message: string;
+        };
         /** Result[BatchClassScheduleResponse] */
         Result_BatchClassScheduleResponse_: {
             /**
@@ -2956,6 +3351,42 @@ export interface components {
             /** Message */
             message: string;
         };
+        /** Result[PageWithStats[ClassroomResponse]] */
+        Result_PageWithStats_ClassroomResponse__: {
+            /**
+             * Code
+             * @constant
+             * @enum {integer}
+             */
+            code: 0;
+            data: components["schemas"]["PageWithStats_ClassroomResponse_"];
+            /** Message */
+            message: string;
+        };
+        /** Result[PageWithStats[CourseListItem]] */
+        Result_PageWithStats_CourseListItem__: {
+            /**
+             * Code
+             * @constant
+             * @enum {integer}
+             */
+            code: 0;
+            data: components["schemas"]["PageWithStats_CourseListItem_"];
+            /** Message */
+            message: string;
+        };
+        /** Result[PageWithStats[TeacherResponse]] */
+        Result_PageWithStats_TeacherResponse__: {
+            /**
+             * Code
+             * @constant
+             * @enum {integer}
+             */
+            code: 0;
+            data: components["schemas"]["PageWithStats_TeacherResponse_"];
+            /** Message */
+            message: string;
+        };
         /** Result[PatrolMatrixResponse] */
         Result_PatrolMatrixResponse_: {
             /**
@@ -3049,6 +3480,18 @@ export interface components {
              */
             code: 0;
             data: components["schemas"]["TeacherGanttResponse"];
+            /** Message */
+            message: string;
+        };
+        /** Result[Union[ScheduleJob, NoneType]] */
+        Result_Union_ScheduleJob__NoneType__: {
+            /**
+             * Code
+             * @constant
+             * @enum {integer}
+             */
+            code: 0;
+            data: components["schemas"]["ScheduleJob"] | null;
             /** Message */
             message: string;
         };
@@ -3172,14 +3615,26 @@ export interface components {
             created_at: string;
             /** Error */
             error?: string | null;
+            /** Finished At */
+            finished_at: string | null;
             /** Job Id */
             job_id: string;
+            /** Period Id */
+            period_id: number | null;
+            /** Progress */
+            progress: number;
+            /** Request Key */
+            request_key: string | null;
             result: components["schemas"]["JobResult"] | null;
+            /** Stage */
+            stage: string;
+            /** Started At */
+            started_at: string | null;
             /**
              * Status
              * @enum {string}
              */
-            status: "pending" | "running" | "failed" | "completed" | "completed_with_violations";
+            status: "pending" | "running" | "failed" | "completed" | "completed_with_violations" | "cancelled" | "timed_out";
         };
         /** ScheduleKPI */
         ScheduleKPI: {
@@ -3268,6 +3723,11 @@ export interface components {
             max_days?: number | null;
             /** Period Id */
             period_id?: number | null;
+            /**
+             * Request Key
+             * @description 同一提交重试时沿用的请求编号
+             */
+            request_key?: string | null;
             /**
              * Strategy
              * @description 策略: full / public_only / major_only
@@ -3433,6 +3893,34 @@ export interface components {
              * @description 学号 (全局唯一)
              */
             student_no: string;
+        };
+        /** StudentListItem */
+        StudentListItem: {
+            /**
+             * Class Id
+             * @description 所属班级ID
+             */
+            class_id: number;
+            /** Class Name */
+            class_name: string | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Grade */
+            grade: number | null;
+            /** Id */
+            id: number;
+            /**
+             * Name
+             * @description 学生姓名
+             */
+            name: string;
+            /**
+             * Student No
+             * @description 学号 (全局唯一)
+             */
+            student_no: string;
+            /** Updated At */
+            updated_at?: string | null;
         };
         /**
          * StudentUpdate
@@ -3613,6 +4101,46 @@ export interface components {
         TeacherGanttResponse: {
             /** Teachers */
             teachers: components["schemas"]["TeacherGanttItem"][];
+        };
+        /**
+         * TeacherResponse
+         * @description 教师响应模型 (含ID和时间戳)
+         */
+        TeacherResponse: {
+            /** Created At */
+            created_at?: string | null;
+            /**
+             * Current Slots
+             * @description 当前已排监考场次
+             * @default 0
+             */
+            current_slots?: number;
+            /** Id */
+            id: number;
+            /**
+             * Is Active
+             * @description 是否启用
+             * @default true
+             */
+            is_active?: boolean;
+            /**
+             * Max Slots
+             * @description 最大监考场次上限
+             * @default 0
+             */
+            max_slots?: number;
+            /**
+             * Name
+             * @description 教师姓名
+             */
+            name: string;
+            /**
+             * @description 教师类型: full_time(专任), part_time(兼职)
+             * @default full_time
+             */
+            teacher_type?: components["schemas"]["TeacherType"];
+            /** Updated At */
+            updated_at?: string | null;
         };
         /** TeacherRoom */
         TeacherRoom: {
@@ -4365,6 +4893,10 @@ export interface operations {
                 search?: string | null;
                 /** @description 返回所有记录 */
                 all?: boolean;
+                /** @description 搜索时同时匹配专业名称 */
+                include_major?: boolean;
+                /** @description 严格匹配班名，用于按班名和年级查找 */
+                exact_name?: string | null;
             };
             header?: never;
             path?: never;
@@ -4378,7 +4910,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, unknown>;
+                    "application/json": components["schemas"]["Result_BasePage_ClassListItem__"];
                 };
             };
             /** @description Validation Error */
@@ -4548,7 +5080,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, unknown>;
+                    "application/json": components["schemas"]["Result_PageWithStats_ClassroomResponse__"];
                 };
             };
             /** @description Validation Error */
@@ -4778,7 +5310,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, unknown>;
+                    "application/json": components["schemas"]["Result_PageWithStats_CourseListItem__"];
                 };
             };
             /** @description Validation Error */
@@ -4821,6 +5353,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    assigned_slots_api_courses_assigned_slots_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Result_AssignedSlotList_"];
                 };
             };
         };
@@ -6153,7 +6705,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, unknown>;
+                    "application/json": components["schemas"]["Result_BasePage_MajorResponse__"];
                 };
             };
             /** @description Validation Error */
@@ -6363,6 +6915,37 @@ export interface operations {
             };
         };
     };
+    cancel_scheduler_job_api_scheduler_cancel__job_id__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Result_ScheduleJob_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_schedule_config_api_scheduler_config_get: {
         parameters: {
             query?: never;
@@ -6416,6 +6999,26 @@ export interface operations {
             };
         };
     };
+    latest_scheduler_job_api_scheduler_latest_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Result_Union_ScheduleJob__NoneType__"];
+                };
+            };
+        };
+    };
     rollback_schedule_version_api_scheduler_rollback__version_id__post: {
         parameters: {
             query?: never;
@@ -6465,7 +7068,7 @@ export interface operations {
         };
         responses: {
             /** @description Successful Response */
-            200: {
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6652,7 +7255,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, unknown>;
+                    "application/json": components["schemas"]["Result_BasePage_StudentListItem__"];
                 };
             };
             /** @description Validation Error */
@@ -6824,7 +7427,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, unknown>;
+                    "application/json": components["schemas"]["Result_PageWithStats_TeacherResponse__"];
                 };
             };
             /** @description Validation Error */
@@ -7057,6 +7660,13 @@ export interface operations {
                 day_of_week?: number | null;
                 /** @description 考试批次 */
                 period_id?: number | null;
+                skip?: number;
+                /** @description 省略时不限制条数 */
+                limit?: number | null;
+                /** @description 按日期、星期、节次或时间搜索 */
+                search?: string | null;
+                /** @description 仅查询无日期周模板 */
+                templates_only?: boolean;
             };
             header?: never;
             path?: never;

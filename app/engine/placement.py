@@ -70,7 +70,7 @@ class CoursePlanner:
         self.exams: list[Exam] = []
 
     def plan(
-        self, courses: list[Course], retained: list[Exam] | None = None
+        self, courses: list[Course], retained: list[Exam] | None = None, *, progress=None
     ) -> tuple[list[Exam], list[ValidationIssue]]:
         for rule in self.priority or []:
             if (
@@ -100,12 +100,16 @@ class CoursePlanner:
             self._reserve(exam, groups, exam.course.course_type == "public")
         # 局部重排保留的编号可能不连续。新编号从已有最大值之后开始。
         self.next_exam_id = max((e.id for e in self.exams), default=0) + 1
-        for course in sorted(courses, key=_course_order):
-            if course.id in kept:
-                continue
-            issue = self._place(course)
-            if issue:
-                issues.append(issue)
+        previous = 15
+        for index, course in enumerate(sorted(courses, key=_course_order), 1):
+            if course.id not in kept:
+                issue = self._place(course)
+                if issue:
+                    issues.append(issue)
+            percent = 15 + 35 * index // len(courses)
+            if progress and percent > previous:
+                progress(percent, f"已处理 {index}/{len(courses)} 门课程")
+                previous = percent
         return self.exams, issues
 
     def _place(self, course: Course) -> ValidationIssue | None:

@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo } from 'react';
 import {
   Users,
   Building2,
@@ -20,37 +20,36 @@ import {
 } from 'lucide-react';
 import type { BaseDataType } from '@/types';
 import {
-  useTeachers,
   useCreateTeacher,
   useUpdateTeacher,
   useDeleteTeacher,
 } from '@/hooks/useTeachers';
 import {
-  useClassrooms,
   useCreateClassroom,
   useUpdateClassroom,
   useDeleteClassroom,
 } from '@/hooks/useClassrooms';
 import {
-  useCourses,
   useCreateCourse,
   useUpdateCourse,
   useDeleteCourse,
 } from '@/hooks/useCourses';
 import {
-  useClasses,
   useCreateClass,
   useUpdateClass,
   useDeleteClass,
 } from '@/hooks/useClasses';
 import {
-  useStudents,
   useCreateStudent,
   useUpdateStudent,
   useDeleteStudent,
 } from '@/hooks/useStudents';
-import { useMajors, useCreateMajor, useUpdateMajor, useDeleteMajor } from '@/hooks/useMajors';
-import { useTimeSlots, usePeriodSelection } from '@/hooks/useTimeSlots';
+import { useCreateMajor, useUpdateMajor, useDeleteMajor } from '@/hooks/useMajors';
+import { usePeriodSelection } from '@/hooks/useTimeSlots';
+import { useBasePage } from '@/hooks/useBasePage';
+import { PAGE_SIZE, pageKey, type BasePage, type ClassChoice } from '@/api/basePage';
+import { getTemplates, toTimeSlot } from '@/api/timeSlots';
+import { RelationPicker } from '@/components/RelationPicker';
 import PeriodPicker from '@/components/PeriodPicker';
 import CourseFields from '@/components/CourseFields';
 import { courseRequest } from '@/components/courseForm';
@@ -60,7 +59,7 @@ import { getClassSchedule } from '@/api/results';
 import { fillTimeSlotTemplates } from '@/api/importExport';
 import apiClient, { requestError } from '@/api/client';
 import { useAccess } from '@/components/SessionGate';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 
 
@@ -247,20 +246,6 @@ const navItems: { key: BaseDataType; label: string; icon: typeof Users }[] = [
   { key: 'time-slots', label: '时段', icon: Clock },
 ];
 
-const ITEMS_PER_PAGE = 10;
-
-// ── 数据类型映射（hook key → snake_case 参数名）────────────────
-const searchKeyMap: Record<BaseDataType, string> = {
-  teachers: 'teachers',
-  classrooms: 'classrooms',
-  courses: 'courses',
-  classes: 'classes',
-  students: 'students',
-  majors: 'majors',
-  'time-slots': 'time-slots',
-};
-
-// ── 全局状态：各 Tab 搜索词 & 页码（初始化为空，后端分页）────────
 interface TabState {
   search: string;
   page: number;
@@ -287,73 +272,53 @@ export default function BaseDataView() {
   const [editItem, setEditItem] = useState<Record<string, unknown> | null>(null);
 
   const current = tabStates[activeTab];
-  // 搜索只筛选当前列表，编辑时关联的专业和班级仍需完整选项。
-  const searchParams = (tab: BaseDataType) =>
-    activeTab === tab && current.search ? { search: current.search, all: true } : { all: true };
+  const [courseClasses, setCourseClasses] = useState<ClassChoice[]>([]);
 
-  // ── 根据 activeTab 切换对应 hook ─────────────────────────────
-  // teachers（获取全量数据，前端分页切片显示）
-  const teachersQuery = useTeachers(searchParams('teachers'));
+  const client = useQueryClient();
+  const showSlots = activeTab === 'time-slots';
+  const calendar = usePeriodSelection(showSlots);
+  const canList = !showSlots || (!calendar.isLoading && !calendar.error &&
+    (!calendar.periods.length || !!calendar.period));
+  const currentQuery = useBasePage(activeTab, current.page, current.search, canList,
+    showSlots ? calendar.period?.id : undefined);
+  const templates = useQuery({
+    queryKey: ['timeSlots', 'templates'],
+    queryFn: ({ signal }) => getTemplates(signal),
+    enabled: activeTab === 'courses' && showEditDialog,
+  });
+
   const createTeacher = useCreateTeacher();
   const updateTeacher = useUpdateTeacher();
   const deleteTeacher = useDeleteTeacher();
 
-  // classrooms（获取全量数据，前端分页切片显示）
-  const classroomsQuery = useClassrooms(searchParams('classrooms'));
   const createClassroom = useCreateClassroom();
   const updateClassroom = useUpdateClassroom();
   const deleteClassroom = useDeleteClassroom();
 
-  // courses（获取全量数据，前端分页切片显示）
-  const coursesQuery = useCourses(searchParams('courses'));
   const createCourse = useCreateCourse();
   const updateCourse = useUpdateCourse();
   const deleteCourse = useDeleteCourse();
 
-  // classes（获取全量数据，前端分页切片显示）
-  const classesQuery = useClasses(searchParams('classes'));
   const createClass = useCreateClass();
   const updateClass = useUpdateClass();
   const deleteClass = useDeleteClass();
 
-  // students（获取全量数据，前端分页切片显示）
-  const studentsQuery = useStudents(searchParams('students'));
   const createStudent = useCreateStudent();
   const updateStudent = useUpdateStudent();
   const deleteStudent = useDeleteStudent();
 
-  // majors（获取全量数据，前端分页切片显示）
-  const majorsQuery = useMajors(searchParams('majors'));
   const createMajor = useCreateMajor();
   const updateMajor = useUpdateMajor();
   const deleteMajor = useDeleteMajor();
 
-  // time-slots（不分页，无搜索）
-  const calendar = usePeriodSelection();
-  // 各批次都附带相同周模板。编辑课程仅读取模板，不替用户切换考试批次。
-  const slotPeriod = calendar.period ?? (activeTab === 'courses' && showEditDialog ? calendar.periods[0] : undefined);
-  const timeSlotsQuery = useTimeSlots(slotPeriod?.id, !calendar.isLoading && !calendar.error && (!calendar.periods.length || !!slotPeriod));
   const fillTemplates = useMutation({
     mutationFn: fillTimeSlotTemplates,
     onSuccess: message => {
       toast.success(message);
-      timeSlotsQuery.refetch();
+      client.invalidateQueries({ queryKey: ['timeSlots'] });
     },
     onError: error => toast.error(requestError(error, '无法补齐时段模板。')),
   });
-
-  // ── 统一获取当前 Tab 的 query 结果 ───────────────────────────
-  const currentQuery = (() => {
-    switch (activeTab) {
-      case 'teachers': return teachersQuery;
-      case 'classrooms': return classroomsQuery;
-      case 'courses': return coursesQuery;
-      case 'classes': return classesQuery;
-      case 'students': return studentsQuery;
-      case 'majors': return majorsQuery;
-      case 'time-slots': return timeSlotsQuery;
-    }
-  })();
 
   // ── 统一获取 CRUD mutation ───────────────────────────────────
   const currentMutations = (() => {
@@ -368,20 +333,21 @@ export default function BaseDataView() {
     }
   })();
 
-  const currentData: Record<string, unknown>[] = (currentQuery.data ?? []).map(item => ({ ...item }));
+  const page = currentQuery.data;
+  const currentData: Record<string, unknown>[] = (page?.items ?? [])
+    .map(row => 'slot_code' in row ? { ...toTimeSlot(row) } : { ...row });
   const saving = currentMutations?.create.isPending || currentMutations?.update.isPending;
-  const editingCourse = activeTab === 'courses' && editItem
-    ? coursesQuery.data?.find(course => course.id === editItem.id) : undefined;
+  const editingCourse = (() => {
+    if (activeTab !== 'courses' || !editItem) return;
+    const row = page?.items.find(item => item.id === editItem.id);
+    if (row && 'linked_classes' in row && row.course_type && row.needs_ab != null && row.is_active != null) {
+      return { ...row, course_type: row.course_type, needs_ab: row.needs_ab, is_active: row.is_active };
+    }
+  })();
 
-  // 前端分页切片（基于全量数据 currentData）
-  const startIndex = (current.page - 1) * ITEMS_PER_PAGE;
-  const endIndex = startIndex + ITEMS_PER_PAGE;
-  const paginatedData = currentData.slice(startIndex, endIndex);
-
-  const totalCount = currentData.length;
-
-  const totalPages = Math.ceil(totalCount / ITEMS_PER_PAGE);
-  const isLoading = currentQuery.isLoading;
+  const totalCount = page?.total ?? 0;
+  const totalPages = Math.ceil(totalCount / PAGE_SIZE);
+  const isLoading = currentQuery.isLoading || (showSlots && calendar.isLoading);
   const isFetching = currentQuery.isFetching;
   const error = currentQuery.error;
 
@@ -393,12 +359,20 @@ export default function BaseDataView() {
     }));
   };
 
+  // 删除后可能已不存在当前页。仅在收到本页的真实总数后校正页码。
+  if (page && current.page > Math.max(1, totalPages)) {
+    setTabState({ page: Math.max(1, totalPages) });
+  }
+
   const handleTabChange = (key: BaseDataType) => {
     setActiveTab(key);
   };
 
   const handleSelectAll = (checked: boolean) => {
-    setTabState({ selected: checked ? paginatedData.map((item) => item.id as number) : [] });
+    const ids = currentData.map(item => Number(item.id));
+    setTabState({ selected: checked
+      ? [...new Set([...current.selected, ...ids])]
+      : current.selected.filter(id => !ids.includes(id)) });
   };
 
   const handleSelectRow = (id: number) => {
@@ -413,6 +387,7 @@ export default function BaseDataView() {
     if (!isAdmin || !editItem?.id || !currentMutations) return;
     currentMutations.delete.mutate(editItem.id as number, {
       onSuccess: () => {
+        setTabState({ selected: current.selected.filter(id => id !== editItem.id) });
         setShowDeleteConfirm(false);
         setEditItem(null);
       },
@@ -454,7 +429,7 @@ export default function BaseDataView() {
       case 'courses': {
         if (editItem && !editingCourse) return toast.warning('该课程已变化，请刷新后重试。');
         try {
-          const request = courseRequest(fields, classesQuery.data ?? [], timeSlotsQuery.data ?? [], editingCourse);
+          const request = courseRequest(fields, courseClasses, templates.data ?? [], editingCourse);
           if (request.mode === 'update') updateCourse.mutate({ id: request.id, payload: request.payload }, callbacks);
           else createCourse.mutate(request.payload, callbacks);
         } catch (error) {
@@ -487,70 +462,36 @@ export default function BaseDataView() {
   };
 
   const handleRefresh = () => {
-    if (activeTab === 'time-slots') {
-      calendar.refetch();
-      if (calendar.periods.length && !calendar.period) return;
-    }
-    currentQuery.refetch();
+    if (showSlots) calendar.refetch();
+    if (canList) currentQuery.refetch();
   };
 
-  // ── 统计面板（实时从 API 数据计算）──────────────────────────
+  // 整体统计和 total 使用同一组筛选条件，翻页不会改变统计值。
   const getStats = () => {
-    switch (activeTab) {
-      case 'teachers': {
-        const list = teachersQuery.data ?? [];
-        return [
-          { label: '总记录数', value: totalCount },
-          { label: '专任教师', value: list.filter((t) => t.teacher_type === 'full_time').length },
-          { label: '兼任教师', value: list.filter((t) => t.teacher_type === 'part_time').length },
-          { label: '已选记录', value: current.selected.length },
-        ];
-      }
-      case 'classrooms': {
-        const list = classroomsQuery.data ?? [];
-        const totalCap = list.reduce((s, c) => s + (c.capacity ?? 0), 0);
-        return [
-          { label: '总记录数', value: totalCount },
-          { label: '总容量', value: totalCap },
-          { label: '平均容量', value: list.length ? Math.round(totalCap / list.length) : 0 },
-          { label: '已选记录', value: current.selected.length },
-        ];
-      }
-      case 'courses': {
-        const list = coursesQuery.data ?? [];
-        return [
-          { label: '总记录数', value: totalCount },
-          { label: '公共课', value: list.filter((c) => c.course_type === 'public').length },
-          { label: '专业课', value: list.filter((c) => c.course_type === 'major').length },
-          { label: '需AB卷', value: list.filter((c) => c.needs_ab).length },
-          { label: '已选记录', value: current.selected.length },
-        ];
-      }
-      default:
-        return [
-          { label: '总记录数', value: totalCount },
-          { label: '已选记录', value: current.selected.length },
-        ];
+    const stats = page && 'stats' in page ? page.stats : {};
+    const rows = [{ label: '总记录数', value: totalCount }];
+    if (activeTab === 'teachers') {
+      rows.push({ label: '专任教师', value: stats.full_time }, { label: '兼任教师', value: stats.part_time });
+    } else if (activeTab === 'classrooms') {
+      rows.push({ label: '总容量', value: stats.total_capacity },
+        { label: '平均容量', value: totalCount ? Math.round(stats.total_capacity / totalCount) : 0 });
+    } else if (activeTab === 'courses') {
+      rows.push({ label: '公共课', value: stats.public }, { label: '专业课', value: stats.major },
+        { label: '需AB卷', value: stats.needs_ab });
     }
+    rows.push({ label: '已选记录', value: current.selected.length });
+    return rows;
   };
 
-  // ── 侧边栏 Badge 数量（从各 query 实时获取）────────────────
-  const badgeCounts: Record<string, number> = {
-    teachers: teachersQuery.data?.length ?? 0,
-    classrooms: classroomsQuery.data?.length ?? 0,
-    courses: coursesQuery.data?.length ?? 0,
-    classes: classesQuery.data?.length ?? 0,
-    students: studentsQuery.data?.length ?? 0,
-    majors: majorsQuery.data?.length ?? 0,
-    'time-slots': timeSlotsQuery.data?.length ?? 0,
-  };
+  function badgeCount(tab: BaseDataType) {
+    if (tab === activeTab) return page?.total;
+    const { page: number, search } = tabStates[tab];
+    const state = client.getQueryState<BasePage>(pageKey(tab, number, search, calendar.period?.id));
+    return state?.isInvalidated ? undefined : state?.data?.total;
+  }
 
   // ── 列配置（复用原有逻辑，统一从数据提取字段渲染）─────────────
   const getColumns = () => {
-    const base = [
-      { key: 'id', label: 'ID', width: '60px' },
-      { key: 'actions', label: '操作', width: '120px' },
-    ];
     switch (activeTab) {
       case 'teachers':
         return [
@@ -781,9 +722,9 @@ export default function BaseDataView() {
                     )}
                     <Icon size={16} className={isActive ? 'text-[#D4A373]' : 'group-hover:text-[#D4A373] transition-colors'} />
                     <span>{item.label}</span>
-                    {/* 从各 hook 实时获取 badge 数量 */}
+                    {/* 未访问的列表无需发请求取数量。 */}
                     <span className="ml-auto text-xs text-[#C8CDD3] dark:text-[#484F58]">
-                      {badgeCounts[item.key] ?? '-'}
+                      {badgeCount(item.key) ?? '—'}
                     </span>
                   </button>
                 );
@@ -792,6 +733,10 @@ export default function BaseDataView() {
           </div>
         </nav>
 
+        <select aria-label="基础资料类型" className="md:hidden form-input-glass rounded-xl"
+          value={activeTab} onChange={event => handleTabChange(event.target.value as BaseDataType)}>
+          {navItems.map(item => <option key={item.key} value={item.key}>{item.label}</option>)}
+        </select>
         {/* Main Content */}
         <div className="flex-1 min-w-0">
           <div className="glass-card rounded-3xl overflow-hidden">
@@ -819,6 +764,7 @@ export default function BaseDataView() {
                   <button
                     onClick={() => {
                       setEditItem(null);
+                      setCourseClasses([]);
                       setShowEditDialog(true);
                     }}
                     className="btn-amber flex items-center gap-2 text-sm"
@@ -828,10 +774,11 @@ export default function BaseDataView() {
                   </button>
                 )}
                 <button
+                  disabled={isFetching}
                   onClick={handleRefresh}
-                  className={`flex items-center gap-2 px-4 py-2 text-sm text-[#8C959F] dark:text-[#8B949E] hover:text-[#D4A373] bg-white/60 dark:bg-[#21262D]/80 hover:bg-[#D4A373]/5 rounded-xl transition-all ${isFetching ? 'animate-spin' : ''}`}
+                  className={`flex items-center gap-2 px-4 py-2 text-sm text-[#8C959F] dark:text-[#8B949E] hover:text-[#D4A373] bg-white/60 dark:bg-[#21262D]/80 hover:bg-[#D4A373]/5 rounded-xl transition-all disabled:opacity-60`}
                 >
-                  <RefreshCw size={14} />
+                  <RefreshCw size={14} className={isFetching ? 'animate-spin' : ''} />
                   刷新
                 </button>
               </div>
@@ -839,7 +786,10 @@ export default function BaseDataView() {
 
             {activeTab === 'time-slots' && (
               <div className="px-4 py-3">
-                <PeriodPicker selection={calendar} disabled={fillTemplates.isPending} />
+                <PeriodPicker selection={{ ...calendar, selectPeriod: choice => {
+                  calendar.selectPeriod(choice);
+                  setTabState({ page: 1, selected: [] });
+                } }} disabled={fillTemplates.isPending} />
               </div>
             )}
 
@@ -848,15 +798,18 @@ export default function BaseDataView() {
               <div className="relative flex-1 max-w-xs">
                 <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#C8CDD3] dark:text-[#484F58]" />
                 <input
-                  type="text"
+                  type="search" aria-label="搜索基础数据"
                   value={current.search}
-                  onChange={(e) => { setTabState({ search: e.target.value, page: 1 }); }}
-                  placeholder="搜索..."
+                  onChange={(e) => { setTabState({ search: e.target.value, page: 1, selected: [] }); }}
+                  placeholder={activeTab === 'students' ? '学号或姓名' : showSlots ? '日期、星期、节次或时间' :
+                    activeTab === 'classes' ? '班级或专业名称' : '搜索名称'}
                   className="form-input-glass pl-9 pr-4 py-2 rounded-xl text-sm w-full"
                 />
               </div>
               <span className="text-xs text-[#8C959F] dark:text-[#8B949E]">
                 已选择 {current.selected.length} 项
+                {!!current.selected.length && <button type="button" className="ml-2 underline"
+                  onClick={() => setTabState({ selected: [] })}>清除选择</button>}
               </span>
             </div>
 
@@ -876,7 +829,8 @@ export default function BaseDataView() {
                       <input
                         type="checkbox"
                         onChange={(e) => handleSelectAll(e.target.checked)}
-                        checked={currentData.length > 0 && current.selected.length === currentData.length}
+                        aria-label="选择本页"
+                        checked={currentData.length > 0 && currentData.every(item => current.selected.includes(Number(item.id)))}
                         className="rounded border-[#C8CDD3] dark:border-[#484F58] text-[#D4A373] focus:ring-[#D4A373]/20"
                       />
                     </th>
@@ -909,11 +863,12 @@ export default function BaseDataView() {
                   ) : currentData.length === 0 ? (
                     <tr>
                       <td colSpan={currentColumns.length + 1} className="px-6 py-12 text-center text-[#C8CDD3] dark:text-[#484F58]">
-                        暂无数据
+                        {error || (showSlots && calendar.error) ? '暂时无法读取数据' : !canList ? '请先选择考试批次' :
+                          current.search ? '没有匹配的记录' : '暂无数据'}
                       </td>
                     </tr>
                   ) : (
-                    paginatedData.map((item) => (
+                    currentData.map((item) => (
                       <tr
                         key={item.id as number}
                         className="data-table-row group/row"
@@ -921,6 +876,7 @@ export default function BaseDataView() {
                         <td className="px-6 py-3.5">
                           <input
                             type="checkbox"
+                            aria-label={`选择记录 #${item.id}`}
                             checked={current.selected.includes(item.id as number)}
                             onChange={() => handleSelectRow(item.id as number)}
                             className="rounded border-[#C8CDD3] dark:border-[#484F58] text-[#D4A373] focus:ring-[#D4A373]/20"
@@ -945,13 +901,13 @@ export default function BaseDataView() {
             {totalPages >= 1 && (
               <div className="px-6 py-4 border-t border-[#F3F4F6] dark:border-[#30363D] flex items-center justify-between">
                 <span className="text-xs text-[#8C959F] dark:text-[#8B949E]">
-                  显示 {(current.page - 1) * ITEMS_PER_PAGE + 1} -{' '}
-                  {Math.min(current.page * ITEMS_PER_PAGE, totalCount)} / {totalCount}
+                  显示 {(current.page - 1) * PAGE_SIZE + 1} -{' '}
+                  {Math.min(current.page * PAGE_SIZE, totalCount)} / {totalCount}
                 </span>
                 <div className="flex items-center gap-1">
                   <button
                     onClick={() => setTabState({ page: Math.max(1, current.page - 1) })}
-                    disabled={current.page === 1}
+                    aria-label="上一页" disabled={current.page === 1}
                     className="w-8 h-8 rounded-lg flex items-center justify-center text-[#8C959F] dark:text-[#8B949E] hover:bg-[#F9FAFB] dark:bg-[#21262D] disabled:opacity-30 transition-colors"
                   >
                     <ChevronLeft size={16} />
@@ -991,7 +947,7 @@ export default function BaseDataView() {
                   })}
                   <button
                     onClick={() => setTabState({ page: Math.min(totalPages, current.page + 1) })}
-                    disabled={current.page === totalPages}
+                    aria-label="下一页" disabled={current.page >= totalPages}
                     className="w-8 h-8 rounded-lg flex items-center justify-center text-[#8C959F] dark:text-[#8B949E] hover:bg-[#F9FAFB] dark:bg-[#21262D] disabled:opacity-30 transition-colors"
                   >
                     <ChevronRight size={16} />
@@ -1013,7 +969,7 @@ export default function BaseDataView() {
                 <div key={index} className="group/stat">
                   <div className="text-xs text-[#8C959F] dark:text-[#8B949E] mb-1">{stat.label}</div>
                   <div className="font-display text-2xl font-semibold text-[#1F2328] dark:text-[#E6EDF3]">
-                    {isLoading ? '-' : stat.value}
+                    {!page ? '—' : stat.value}
                   </div>
                 </div>
               ))}
@@ -1125,9 +1081,8 @@ export default function BaseDataView() {
               )}
               {activeTab === 'courses' && (
                 editItem && !editingCourse ? <p role="alert">该课程已变化，请刷新后重试。</p> :
-                <CourseFields course={editingCourse} classes={classesQuery.data ?? []}
-                  slots={timeSlotsQuery.data ?? []} classesStatus={classesQuery.status}
-                  slotsStatus={calendar.error ? 'error' : timeSlotsQuery.status} />
+                <CourseFields course={editingCourse} classes={courseClasses} onSelectClasses={setCourseClasses}
+                  slots={templates.data ?? []} slotsStatus={templates.status} />
               )}
               {/* 专业：名称 */}
               {activeTab === 'majors' && (
@@ -1144,14 +1099,11 @@ export default function BaseDataView() {
                 </>
               )}
               {(activeTab === 'classes' || activeTab === 'students') && (
-                <label className="block text-sm">{activeTab === 'classes' ? '所属专业' : '所属班级'}
-                  <select className="form-input-glass rounded-xl w-full mt-1" id="edit-relation" name="relation" required
-                    defaultValue={String((activeTab === 'classes' ? editItem?.major_id : editItem?.class_id) ?? '')}>
-                    <option value="">请选择</option>
-                    {(activeTab === 'classes' ? majorsQuery.data : classesQuery.data)?.map(item =>
-                      <option key={item.id} value={item.id}>{item.name}{'grade' in item ? ' · ' + item.grade + ' 年级' : ''} · #{item.id}</option>)}
-                  </select>
-                </label>
+                <RelationPicker type={activeTab === 'classes' ? 'majors' : 'classes'}
+                  initial={!editItem ? undefined : activeTab === 'classes'
+                    ? { id: Number(editItem.major_id), name: String(editItem.major_name || '原专业') }
+                    : { id: Number(editItem.class_id), name: String(editItem.class_name || '原班级'),
+                      grade: Number(editItem.grade) }} />
               )}
               {(activeTab === 'classes' || activeTab === 'students') && currentColumns
                 .filter(c => (activeTab === 'classes' ? ['name', 'grade', 'student_count'] : ['student_no', 'name']).includes(c.key))
@@ -1269,11 +1221,7 @@ export default function BaseDataView() {
 
 function ClassroomDetailDialog({ classroom, onClose }: { classroom: Record<string, unknown>; onClose: () => void }) {
   const classroomId = Number(classroom.id || 0);
-  const name = String(classroom.name || '');
-  const capacity = Number(classroom.capacity || 0);
-
-  // 接入后端 API
-  const [data, setData] = useState<{
+  interface RoomDetail {
     classroom_name: string;
     capacity: number;
     exam_count: number;
@@ -1287,19 +1235,15 @@ function ClassroomDetailDialog({ classroom, onClose }: { classroom: Record<strin
       classes_str: string;
       fixed_teachers_str: string;
     }>;
-  } | null>(null);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    if (!classroomId) {
-      setLoading(false);
-      return;
-    }
-    apiClient.get<{ code: number; data: NonNullable<typeof data> }>(`/classrooms/${classroomId}/exams`)
-      .then(res => setData(res.data.data))
-      .catch(console.error)
-      .finally(() => setLoading(false));
-  }, [classroomId]);
+  }
+  const { data, isLoading: loading } = useQuery({
+    queryKey: ['classrooms', 'exams', classroomId],
+    enabled: !!classroomId,
+    queryFn: async ({ signal }) => {
+      const response = await apiClient.get<{ data: RoomDetail }>(`/classrooms/${classroomId}/exams`, { signal });
+      return response.data.data;
+    },
+  });
 
   if (loading) {
     return (
@@ -1379,7 +1323,7 @@ function ClassroomDetailDialog({ classroom, onClose }: { classroom: Record<strin
 
 function CourseDetailDialog({ course, onClose }: { course: Record<string, unknown>; onClose: () => void }) {
   const courseId = Number(course.id || 0);
-  const [data, setData] = useState<{
+  interface CourseDetail {
     course_name: string;
     needs_ab: boolean;
     student_count: number;
@@ -1408,8 +1352,15 @@ function CourseDetailDialog({ course, onClose }: { course: Record<string, unknow
       teachers_str: string;
       exam_paper: string;
     }>;
-  } | null>(null);
-  const [loading, setLoading] = useState(true);
+  }
+  const { data, isLoading: loading } = useQuery({
+    queryKey: ['courses', 'exams', courseId],
+    enabled: !!courseId,
+    queryFn: async ({ signal }) => {
+      const response = await apiClient.get<{ data: CourseDetail }>(`/courses/${courseId}/exams`, { signal });
+      return response.data.data;
+    },
+  });
   const [classesOpen, setClassesOpen] = useState(false);
 
   // 将 linked_classes 按 exams 展开成行，用于「关联班级」面板
@@ -1427,11 +1378,9 @@ function CourseDetailDialog({ course, onClose }: { course: Record<string, unknow
       is_first: boolean;
       row_span: number;
     }> = [];
-    const rowCount: Record<number, number> = {};
 
     (data?.linked_classes || []).forEach(c => {
       const exams = c.exams || [];
-      rowCount[c.class_id] = exams.length || 1;
       if (exams.length === 0) {
         rows.push({
           class_id: c.class_id,
@@ -1454,14 +1403,6 @@ function CourseDetailDialog({ course, onClose }: { course: Record<string, unknow
     });
     return rows;
   }, [data?.linked_classes]);
-
-  useEffect(() => {
-    if (!courseId) { setLoading(false); return; }
-    apiClient.get<{ code: number; data: NonNullable<typeof data> }>(`/courses/${courseId}/exams`)
-      .then(res => setData(res.data.data))
-      .catch(console.error)
-      .finally(() => setLoading(false));
-  }, [courseId]);
 
   if (loading) {
     return (
@@ -1657,23 +1598,13 @@ function MajorDetailDialog({ major, onClose }: { major: Record<string, unknown>;
   const name = String(major.name || '');
 
   // 调用后端 API 获取该专业下的班级列表（含考试数量）
-  const [classesData, setClassesData] = useState<Array<{
-    class_id: number;
-    class_name: string;
-    grade: number;
-    student_count: number;
-    exam_count: number;
-  }> | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-
-  useEffect(() => {
-    import('@/api/exams').then(({ getMajorClassesExamCounts }) => {
-      getMajorClassesExamCounts(majorId)
-        .then(res => setClassesData(res.classes))
-        .catch(console.error)
-        .finally(() => setIsLoading(false));
-    });
-  }, [majorId]);
+  const { data: classesData, isLoading, error } = useQuery({
+    queryKey: ['majors', 'classes', majorId],
+    queryFn: async () => {
+      const { getMajorClassesExamCounts } = await import('@/api/exams');
+      return (await getMajorClassesExamCounts(majorId)).classes;
+    },
+  });
 
   // 计算总人数和总班级数
   const totalStudents = classesData?.reduce((s, c) => s + (c.student_count ?? 0), 0) ?? 0;
@@ -1701,7 +1632,7 @@ function MajorDetailDialog({ major, onClose }: { major: Record<string, unknown>;
           <div className="space-y-2 animate-pulse">
             {[1,2,3].map(i => <div key={i} className="h-12 bg-[#F3F4F6] dark:bg-[#30363D] rounded-lg" />)}
           </div>
-        ) : totalClasses === 0 || !classesData ? (
+        ) : error ? <p role="alert">无法读取专业班级信息。</p> : totalClasses === 0 || !classesData ? (
           <p className="text-sm text-[#C8CDD3] dark:text-[#484F58] py-4 text-center">暂无班级数据。</p>
         ) : (
           <table className="w-full text-xs">

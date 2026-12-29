@@ -78,6 +78,8 @@ class Settings(BaseSettings):
 
     # 排考引擎配置
     SCHEDULER_MAX_SOLVE_TIME: int = 300  # 秒
+    JOB_TIMEOUT_SECONDS: int = Field(300, ge=1, le=86400)
+    JOB_QUEUE_TIMEOUT_SECONDS: int = Field(3600, ge=1, le=604800)
     SCHEDULER_LOG_SEARCH_PROGRESS: bool = False
 
     # 日志配置

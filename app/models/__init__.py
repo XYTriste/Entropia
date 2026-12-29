@@ -18,6 +18,7 @@ from app.models.exam_teacher import ExamTeacher
 from app.models.major import Major
 from app.models.patrol_teacher import PatrolTeacher
 from app.models.schedule_config import ScheduleConfig
+from app.models.schedule_task import ScheduleRequest, ScheduleTask
 from app.models.schedule_version import ScheduleVersion
 from app.models.student import Student
 from app.models.teacher import Teacher
@@ -40,6 +41,8 @@ __all__ = [
     "ExamTeacher",
     "PatrolTeacher",
     "ScheduleConfig",
+    "ScheduleTask",
+    "ScheduleRequest",
     "AuditLog",
     "ScheduleVersion",
 ]

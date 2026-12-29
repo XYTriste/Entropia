@@ -12,11 +12,12 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 
-from app.models import Base, ExamPeriod, ScheduleConfig, ScheduleVersion, TimeSlot
+from app.models import Base, ExamPeriod, ScheduleConfig, ScheduleTask, ScheduleVersion, TimeSlot
 from scripts.init_db import (
     AB_REVISION,
     DATE_REVISION,
     PERIOD_REVISION,
+    TASK_REVISION,
     initialize,
     migration_config,
 )
@@ -61,7 +62,7 @@ def test_upgrade_from_empty_database_and_rebuild(migration_db):
     assert not sa.inspect(db).get_table_names()
     config = migration_config(db)
     command.upgrade(config, "head")
-    assert MigrationContext.configure(db).get_current_heads() == (PERIOD_REVISION,)
+    assert MigrationContext.configure(db).get_current_heads() == (TASK_REVISION,)
     assert compare_metadata(MigrationContext.configure(db), Base.metadata) == []
     # 限此事务内刚创建的空测试结构，检查 PostgreSQL 特有的枚举可重新创建。
     command.downgrade(config, "base")
@@ -102,7 +103,7 @@ def test_upgrade_preserves_old_config_and_dated_slots(migration_db, has_revision
 
     initialize(db, adopt=None if has_revision else DATE_REVISION)
     initialize(db)
-    assert MigrationContext.configure(db).get_current_heads() == (PERIOD_REVISION,)
+    assert MigrationContext.configure(db).get_current_heads() == (TASK_REVISION,)
     row = db.execute(sa.select(ScheduleConfig.__table__)).mappings().one()
     assert (row["max_days"], row["exam_weeks"], row["patrol_teacher_count_per_slot_pair"]) == (
         5,
@@ -169,7 +170,7 @@ def published_rows(db):
     """比对升级前后考务数据，排除会新增字段的配置和新补的空白时段。"""
     result = {}
     for table in Base.metadata.sorted_tables:
-        if table.name in ("schedule_configs", "exam_periods"):
+        if table.name in ("schedule_configs", "exam_periods", "schedule_tasks", "schedule_task_requests"):
             continue
         if table.name == "schedule_versions":
             columns = [
@@ -210,12 +211,14 @@ def test_upgrade_preserves_published_schedule_and_custom_template(migration_db):
 def test_adopt_current_create_all_only_after_explicit_match(migration_db):
     db = migration_db
     Base.metadata.create_all(db)
-    assert PERIOD_REVISION in initialize(db, check=True)
+    assert TASK_REVISION in initialize(db, check=True)
     with pytest.raises(RuntimeError, match="无版本旧库"):
         initialize(db)
+    with pytest.raises(RuntimeError, match="无版本旧库"):
+        initialize(db, adopt=PERIOD_REVISION)
     assert "alembic_version" not in sa.inspect(db).get_table_names()
-    initialize(db, adopt=PERIOD_REVISION)
-    assert MigrationContext.configure(db).get_current_heads() == (PERIOD_REVISION,)
+    initialize(db, adopt=TASK_REVISION)
+    assert MigrationContext.configure(db).get_current_heads() == (TASK_REVISION,)
     with pytest.raises(RuntimeError, match="重复接管"):
         initialize(db, adopt=AB_REVISION)
 
@@ -321,3 +324,113 @@ def test_reject_partial_schema_without_modifying_it(migration_db):
         initialize(db, adopt=DATE_REVISION)
     assert sa.inspect(db).get_table_names() == ["schedule_configs"]
     assert db.scalar(sa.text("SELECT id FROM schedule_configs")) == 42
+
+
+@pytest.mark.parametrize("has_revision", [True, False])
+def test_task_upgrade_and_downgrade_preserve_managed_schedule(migration_db, has_revision):
+    db = migration_db
+    config = migration_config(db)
+    command.upgrade(config, PERIOD_REVISION)
+    seed_published_schedule(db)
+    db.execute(sa.insert(TimeSlot), calendar_rows()[1:])
+    version_id = db.scalar(sa.select(ScheduleVersion.id))
+    period_id = db.execute(
+        sa.insert(ExamPeriod).values(
+            start_date=date(2026, 6, 1), weeks=2, revision=9, active_version_id=version_id
+        )
+    ).inserted_primary_key[0]
+    db.execute(
+        sa.update(TimeSlot).where(TimeSlot.exam_date.is_not(None)).values(period_id=period_id)
+    )
+    db.execute(
+        sa.update(ScheduleVersion).values(
+            period_id=period_id, base_revision=8, operator="test", inputs_snapshot='{"test":true}'
+        )
+    )
+
+    def managed_rows():
+        return (
+            published_rows(db),
+            db.execute(sa.select(ExamPeriod.__table__)).all(),
+            db.execute(sa.select(ScheduleVersion.__table__)).all(),
+            db.execute(
+                sa.select(TimeSlot.__table__)
+                .where(TimeSlot.exam_date.is_not(None))
+                .order_by(TimeSlot.id)
+            ).all(),
+        )
+
+    before = managed_rows()
+    if not has_revision:
+        db.exec_driver_sql("DROP TABLE alembic_version")
+        assert PERIOD_REVISION in initialize(db, check=True)
+        with pytest.raises(RuntimeError, match="无版本旧库"):
+            initialize(db, adopt=TASK_REVISION)
+        assert not sa.inspect(db).has_table("schedule_tasks")
+    initialize(db, adopt=None if has_revision else PERIOD_REVISION)
+    assert MigrationContext.configure(db).get_current_heads() == (TASK_REVISION,)
+    assert db.scalar(sa.select(ScheduleTask.id)) is None
+    assert managed_rows() == before
+    command.downgrade(config, PERIOD_REVISION)
+    assert not sa.inspect(db).has_table("schedule_tasks")
+    assert managed_rows() == before
+    initialize(db)
+    assert compare_metadata(MigrationContext.configure(db), Base.metadata) == []
+    assert managed_rows() == before
+
+
+def test_task_table_enforces_deduplication_and_preserves_queue(migration_db):
+    db = migration_db
+    initialize(db)
+
+    def submit(**overrides):
+        values = {
+            "job_id": str(uuid4()),
+            "operator": "test",
+            "payload": {"period_id": 17, "course_ids": [12, 13]},
+            "status": "pending",
+            "stage": "等待排考",
+            "progress": 0,
+        }
+        db.execute(sa.insert(ScheduleTask).values(values | overrides))
+
+    first = str(uuid4())
+    submit(job_id=first, request_key="retry", active_key="active")
+    for duplicate in (
+        {"job_id": first},
+        {"request_key": "retry"},
+        {"active_key": "active"},
+        {"progress": -1},
+        {"progress": 101},
+    ):
+        with pytest.raises(sa.exc.IntegrityError), db.begin_nested():
+            submit(**duplicate)
+    db.execute(
+        sa.update(ScheduleTask)
+        .where(ScheduleTask.job_id == first)
+        .values(status="completed", active_key=None, progress=100, result={"version_id": 42})
+    )
+    submit(operator="another", request_key="retry", active_key="active")
+    submit()
+    submit()
+    initialize(db)
+    rows = db.execute(sa.select(ScheduleTask.__table__).order_by(ScheduleTask.id)).mappings().all()
+    assert len(rows) == 4
+    assert rows[0]["result"] == {"version_id": 42}
+    assert rows[1]["stage"] == "等待排考"
+    assert rows[1]["payload"] == {"period_id": 17, "course_ids": [12, 13]}
+    assert rows[1]["result"] is None
+    assert rows[2]["active_key"] is rows[3]["active_key"] is None
+
+
+@pytest.mark.parametrize("revision", [AB_REVISION, PERIOD_REVISION])
+def test_adopt_rejects_partial_task_schema(migration_db, revision):
+    db = migration_db
+    command.upgrade(migration_config(db), revision)
+    db.exec_driver_sql("DROP TABLE alembic_version")
+    db.exec_driver_sql("CREATE TABLE schedule_tasks (id INTEGER PRIMARY KEY)")
+    db.exec_driver_sql("INSERT INTO schedule_tasks VALUES (42)")
+    with pytest.raises(RuntimeError, match="不一致|部分升级|缺失列"):
+        initialize(db, adopt=revision)
+    assert not sa.inspect(db).has_table("alembic_version")
+    assert db.scalar(sa.text("SELECT id FROM schedule_tasks")) == 42
