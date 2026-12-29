@@ -1,73 +1,25 @@
-# React + TypeScript + Vite
+# 考试排考系统前端
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Compose 由 Nginx 在根路径提供本应用，保留 `/static/index.html` 作为旧版入口。前端变更需要重新构建 nginx 镜像。本机开发请先按[操作手册](../docs/操作手册.md)配置 Python 环境并在 8000 端口启动 API。
 
-Currently, two official plugins are available:
+在本目录使用 Node.js 24。
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
-
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
-
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+```bash
+npm ci --ignore-scripts
+npm run dev
 ```
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
+打开 [Vite 开发页面](http://localhost:3000/)。开发服务器将 `/api` 代理到本机 API。账号权限由[后端](../docs/access-control.md)控制。
 
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
+## 更新接口与验收
 
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+- 修改后端接口后，运行 `npm run api:generate` 从 FastAPI 路由生成 [TypeScript 定义](src/api/contracts.generated.ts)。生成脚本优先使用环境变量 `PYTHON`，再查项目根目录的 `.venv`，最后使用 PATH 中的 Python。
+- [接口类型工具](src/api/contract.ts)按路径和方法提取响应及查询参数。排考、版本、结果与[导入导出](../docs/data-io.md)等流程使用生成类型。不要手工修改生成文件。
+- 提交前运行以下检查。构建默认输出至 `dist`。独立的[浏览器回归](../docs/操作手册.md)还需要 Chromium 和测试用构建。
+
+```bash
+npm run api:check
+npm run typecheck
+node --test src/*.test.mjs
+npm run build
 ```

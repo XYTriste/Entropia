@@ -42,7 +42,7 @@ COPY app/ ./app/
 COPY scripts/ ./scripts/
 COPY migrations/ ./migrations/
 COPY tests/ ./tests/
-COPY alembic.ini pytest.ini ./
+COPY alembic.ini pytest.ini export_results.py ./
 CMD ["python", "-m", "pytest", "-q"]
 
 # --------------------------------------------
@@ -77,7 +77,7 @@ RUN groupadd -r scheduler && useradd -r -g scheduler scheduler \
 # 复制应用代码（保持目录结构）
 COPY --chown=scheduler:scheduler app/ ./app/
 COPY --chown=scheduler:scheduler scripts/ ./scripts/
-COPY --chown=scheduler:scheduler alembic.ini ./
+COPY --chown=scheduler:scheduler alembic.ini export_results.py ./
 COPY --chown=scheduler:scheduler migrations/ ./migrations/
 
 # 暴露应用端口

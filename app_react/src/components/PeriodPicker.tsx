@@ -26,6 +26,10 @@ export default function PeriodPicker({ selection, disabled = false }: {
     }
     generate.mutate({ startDate, weeks, newPeriod }, {
       onSuccess: data => {
+        if (!data.period_id) {
+          toast.warning('没有收到批次编号，请刷新并重新核对考试日历。');
+          return;
+        }
         selectPeriod(data.period_id);
         toast.success(`已选择批次 #${data.period_id}，共 ${data.total} 个时段。`);
       },

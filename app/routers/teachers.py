@@ -22,9 +22,7 @@ from app.database import get_db
 from app.models.teacher import Teacher, TeacherType
 from app.models.exam import Exam
 from app.models.exam_teacher import ExamTeacher
-from app.models.time_slot import TimeSlot
-from app.models.classroom import Classroom
-from app.models.course import Course
+from app.services.current_schedule import duty_key
 from app.models.exam_classroom import ExamClassroom
 from app.models.exam_classroom_class import ExamClassroomClass
 from app.schemas.teacher import TeacherCreate, TeacherResponse, TeacherUpdate
@@ -256,6 +254,7 @@ async def get_teacher_exams(
     result = await db.execute(
         select(ExamTeacher)
         .where(ExamTeacher.teacher_id == teacher_id)
+        .execution_options(populate_existing=True)
         .options(
             selectinload(ExamTeacher.exam).selectinload(Exam.course),
             selectinload(ExamTeacher.exam).selectinload(Exam.time_slot),
@@ -321,10 +320,14 @@ async def get_teacher_exams(
             exam_info["assigned_classes"] = assigned_classes
             fixed_exams.append(exam_info)
         else:
-            # 流动监考按 slot_pair 去重计数（T1/T2 或 T3/T4 只算 1 场）
-            sp = 1 if slot.slot_code in ("T1", "T2") else 2 if slot.slot_code in ("T3", "T4") else 0
-            seen_patrol_pairs.add((slot.day_of_week, sp))
+            if slot:
+                seen_patrol_pairs.add(
+                    duty_key("patrol", slot.id, slot.exam_date or slot.day_of_week, slot.slot_code)
+                )
             patrol_exams.append(exam_info)
+
+    def by_time(row):
+        return row["exam_date"] or "", row["day_of_week"] or 0, row["slot_code"], row["exam_id"]
 
     return {
         "code": 0,
@@ -336,7 +339,7 @@ async def get_teacher_exams(
             "max_slots": teacher.max_slots,
             "fixed_count": len(fixed_exams),
             "patrol_count": len(seen_patrol_pairs),
-            "fixed_exams": sorted(fixed_exams, key=lambda x: (x["day_of_week"] or 0, x["slot_code"] or "")),
-            "patrol_exams": sorted(patrol_exams, key=lambda x: (x["day_of_week"] or 0, x["slot_code"] or "")),
+            "fixed_exams": sorted(fixed_exams, key=by_time),
+            "patrol_exams": sorted(patrol_exams, key=by_time),
         },
     }

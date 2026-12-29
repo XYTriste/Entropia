@@ -586,7 +586,7 @@ const App = {
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     },
     // 通用表格渲染
     renderTable(tableId, columns, rows, emptyText = '暂无数据') {
@@ -1115,7 +1115,39 @@ const App = {
 
     // ---- 导入导出 ----
     async importExport() {
-      // Static page, no dynamic load needed
+      if (!['admin', 'exporter'].includes(App.identity?.role)) return;
+      const picker = document.getElementById('exportVersion');
+      const note = document.getElementById('exportScope');
+      const previous = picker.value;
+      picker.disabled = true;
+      note.textContent = '正在读取版本…';
+      const request = Symbol();
+      App.exportRequest = request;
+      try {
+        const { data } = await App.api.get('/scheduler/versions');
+        if (request !== App.exportRequest) return;
+        picker.replaceChildren(new Option('现行考表（下载时的正式安排）', ''));
+        for (const version of data.items) {
+          const state = version.active ? '生效中' : version.status === 'draft' ? '草稿' : '归档';
+          const batch = version.period_id ? '批次 #' + version.period_id : '旧版本';
+          const option = new Option([batch, '#' + version.id, version.version_no, state,
+            App.validation.label(version.validation_status)].join(' · '), String(version.id));
+          option.dataset.state = state;
+          picker.add(option);
+        }
+        picker.value = previous;
+        picker.onchange = () => {
+          note.textContent = picker.selectedIndex < 0 ? '之前选择的版本已不存在，请重新选择。'
+            : picker.value ? '只导出选定版本。草稿及历史安排请勿当作现行考表分发。'
+            : '导出当前正式安排，版本切换后将以新安排为准。';
+        };
+        picker.onchange();
+      } catch {
+        if (request !== App.exportRequest) return;
+        note.textContent = '版本列表加载失败，请重新进入本页后再导出。';
+        return;
+      }
+      picker.disabled = false;
     },
 
     // ---- 审计日志 ----
@@ -2854,159 +2886,137 @@ const App = {
         }
       }, '确定补齐', '取消');
     },
+    resetReview() {
+      App.review = null;
+      document.getElementById('btnCommitImport').style.display = 'none';
+      document.getElementById('importResultPanel').style.display = 'none';
+    },
     handleFileUpload(event) {
+      App.handlers.resetReview();
       const file = event.target.files[0];
+      document.getElementById('uploadPreview').style.display = file ? 'block' : 'none';
       if (!file) return;
       document.getElementById('uploadFileName').textContent = file.name;
       document.getElementById('uploadFileSize').textContent = (file.size / 1024).toFixed(1) + ' KB';
-      document.getElementById('uploadPreview').style.display = 'block';
-      document.getElementById('importResultPanel').style.display = 'none';
     },
     clearUpload() {
+      if (App.importing) return;
+      App.handlers.resetReview();
       document.getElementById('importFileInput').value = '';
       document.getElementById('uploadPreview').style.display = 'none';
-      document.getElementById('importResultPanel').style.display = 'none';
     },
-    async confirmImport() {
-      const fileInput = document.getElementById('importFileInput');
-      const importType = document.getElementById('importTypeSelect').value;
-      if (!fileInput.files[0]) { App.utils.showToast('请选择文件', 'warning'); return; }
-      const formData = new FormData();
-      formData.append('file', fileInput.files[0]);
+    async confirmImport(commit = false) {
+      const input = document.getElementById('importFileInput');
+      const select = document.getElementById('importTypeSelect');
+      const file = input.files[0];
+      const entity = select.value;
+      if (!file || App.importing) return;
+      if (commit && (App.review?.file !== file || App.review?.entity !== entity)) {
+        App.utils.showToast('文件或类型已更改，请先预检。', 'warning');
+        return;
+      }
+      App.handlers.resetReview();
+      App.importing = true;
+      const preview = document.getElementById('btnConfirmImport');
+      preview.disabled = select.disabled = input.disabled = true;
+      preview.textContent = commit ? '正在重新校验并写入…' : '正在预检…';
+      const form = new FormData();
+      form.append('file', file);
+      const path = entity === 'all-in-one' ? 'import-excel-all' : 'import-excel/' + entity;
       try {
-        if (importType === 'all-in-one') {
-          const result = await App.api.post('/import-export/import-excel-all', formData);
-          App.handlers.showAllInOneImportResult(result);
-          if (result.data && result.data.success) {
-            App.utils.showToast('全量导入成功', 'success');
-          } else {
-            App.utils.showToast('全量导入完成，部分数据有错误', 'warning');
+        const { data } = await App.api.post('/import-export/' + path + '?dry_run=' + !commit, form);
+        if (file !== input.files[0] || entity !== select.value) return;
+        if (data?.dry_run !== !commit || !Array.isArray(data.issues) || !Array.isArray(data.sheets)) {
+          App.utils.showToast('导入报告不完整，请核对基础资料后再操作。', 'error');
+          return;
+        }
+        if (data.success && !data.error_count && !data.issues.length) {
+          if (!commit && data.committed === false && data.valid_count > 0) {
+            App.review = { file, entity };
+            const confirm = document.getElementById('btnCommitImport');
+            confirm.textContent = '确认整批导入 ' + data.valid_count + ' 条';
+            confirm.style.display = 'inline-flex';
+          } else if (commit && data.committed === true) {
+            for (const key of Object.keys(App.cache)) App.cache[key] = null;
+            input.value = '';
+            document.getElementById('uploadPreview').style.display = 'none';
           }
+        }
+        App.handlers.showImportResult(data);
+      } catch {
+        if (commit) App.utils.showToast('请核对基础资料后再预检，避免重复提交。', 'warning');
+      } finally {
+        App.importing = false;
+        preview.disabled = select.disabled = input.disabled = false;
+        preview.textContent = '预检文件';
+      }
+    },
+    showImportResult(data) {
+      document.getElementById('importResultPanel').style.display = 'block';
+      const ok = data.success && (data.dry_run || data.committed);
+      for (const name of ['Success', 'Error']) {
+        const alert = document.getElementById('import' + name + 'Alert');
+        alert.style.display = (name === 'Success') === ok ? 'block' : 'none';
+        alert.querySelector('span').textContent = data.overall_summary;
+      }
+      document.getElementById('importSheetSummary').replaceChildren(...data.sheets.map(sheet => {
+        const detail = document.createElement('p');
+        detail.textContent = [sheet.sheet_name, '共 ' + sheet.total_count + ' 条',
+          '通过 ' + sheet.valid_count + ' 条', '写入 ' + sheet.success_count + ' 条'].join(' · ');
+        return detail;
+      }));
+      const rows = (id, values) => {
+        const table = document.getElementById(id);
+        table.style.display = values.length ? 'block' : 'none';
+        table.querySelector('tbody').replaceChildren(...values.map(fields => {
+          const row = document.createElement('tr');
+          for (const field of fields) row.insertCell().textContent = field ?? '—';
+          return row;
+        }));
+      };
+      rows('importErrorTable', data.issues.length
+        ? data.issues.map(i => [i.sheet_name, i.row, [i.column, i.cell].filter(Boolean).join(' · '), i.message])
+        : data.errors.map(e => [null, null, null, e]));
+      rows('importWarningTable', data.warnings.map(w => [w]));
+    },
+    exportExcel() {
+      return App.handlers.downloadReport('excel', '', '现行');
+    },
+    exportSelected(format) {
+      const picker = document.getElementById('exportVersion');
+      const selected = picker.selectedOptions[0];
+      if (picker.disabled || !selected) {
+        App.utils.showToast('请先核对导出范围。', 'warning');
+        return;
+      }
+      return App.handlers.downloadReport(format, picker.value, selected.dataset.state || '现行');
+    },
+    async downloadReport(format, versionId, state) {
+      const suffix = versionId ? '?version_id=' + encodeURIComponent(versionId) : '';
+      const extension = { excel: 'xlsx', 'teacher-stats': 'xlsx', sql: 'sql', json: 'json' }[format];
+      const name = format === 'teacher-stats' ? '教师场次统计' : '排考结果';
+      try {
+        const response = await fetch(API_BASE + '/import-export/export/' + format + suffix);
+        if (!response.ok) {
+          const info = await response.json().catch(() => null);
+          throw new Error(typeof info?.detail === 'string' ? info.detail : '无法导出该版本。');
+        }
+        let blob;
+        if (format === 'json') {
+          const { data } = await response.json();
+          if (!Array.isArray(data?.exams) || (versionId && String(data.version_id) !== versionId)) {
+            throw new Error('报表和所选版本不符。');
+          }
+          blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
         } else {
-          const result = await App.api.post(`/import-export/import-excel/${importType}`, formData);
-          App.handlers.showImportResult(result);
-          if (result.success) {
-            App.utils.showToast(`成功导入 ${result.success_count} 条数据`, 'success');
-          } else {
-            App.utils.showToast(`导入完成，${result.error_count} 条错误`, 'warning');
-          }
+          if (!response.headers.get('content-disposition')) throw new Error('未收到有效的报表文件。');
+          blob = await response.blob();
         }
-      } catch (e) {
-        App.utils.showToast(e.message || '导入失败', 'error');
+        const label = state + (versionId ? '_v' + versionId : '');
+        App.utils.downloadBlob(blob, name + '_' + label + '_' + App.utils.formatDate(new Date()) + '.' + extension);
+      } catch (error) {
+        App.utils.showToast(error.message || '导出失败', 'error');
       }
-    },
-    showImportResult(result) {
-      const panel = document.getElementById('importResultPanel');
-      const successAlert = document.getElementById('importSuccessAlert');
-      const errorAlert = document.getElementById('importErrorAlert');
-      const errorTable = document.getElementById('importErrorTable');
-      const warningTable = document.getElementById('importWarningTable');
-
-      panel.style.display = 'block';
-
-      if (result.success) {
-        successAlert.style.display = 'block';
-        successAlert.querySelector('span').textContent = `导入成功: ${result.success_count} 条`;
-        errorAlert.style.display = 'none';
-      } else {
-        successAlert.style.display = 'none';
-        errorAlert.style.display = 'block';
-        errorAlert.querySelector('span').textContent = `导入失败: ${result.error_count} 条错误`;
-      }
-
-      if (result.errors && result.errors.length) {
-        errorTable.style.display = 'block';
-        const tbody = errorTable.querySelector('tbody');
-        tbody.innerHTML = result.errors.map(err => `<tr><td style="color:red;">${App.utils.escapeHtml(String(err))}</td></tr>`).join('');
-      } else {
-        errorTable.style.display = 'none';
-      }
-
-      if (result.warnings && result.warnings.length) {
-        warningTable.style.display = 'block';
-        const tbody = warningTable.querySelector('tbody');
-        tbody.innerHTML = result.warnings.map(w => `<tr><td style="color:orange;">${App.utils.escapeHtml(String(w))}</td></tr>`).join('');
-      } else {
-        warningTable.style.display = 'none';
-      }
-    },
-    showAllInOneImportResult(result) {
-      const panel = document.getElementById('importResultPanel');
-      const successAlert = document.getElementById('importSuccessAlert');
-      const errorAlert = document.getElementById('importErrorAlert');
-      const errorTable = document.getElementById('importErrorTable');
-      const warningTable = document.getElementById('importWarningTable');
-
-      panel.style.display = 'block';
-
-      const data = result.data || {};
-      const sheets = data.sheets || [];
-      const overallSuccess = data.success;
-
-      if (overallSuccess) {
-        successAlert.style.display = 'block';
-        successAlert.querySelector('span').textContent = data.overall_summary || '全量导入成功';
-        errorAlert.style.display = 'none';
-      } else {
-        successAlert.style.display = 'none';
-        errorAlert.style.display = 'block';
-        errorAlert.querySelector('span').textContent = data.overall_summary || '全量导入部分失败';
-      }
-
-      // 汇总所有Sheet的错误
-      let allErrors = [];
-      let allWarnings = [];
-      for (const sheet of sheets) {
-        if (sheet.errors && sheet.errors.length) {
-          sheet.errors.forEach(e => allErrors.push(`[${sheet.label}] ${e}`));
-        }
-        if (sheet.warnings && sheet.warnings.length) {
-          sheet.warnings.forEach(w => allWarnings.push(`[${sheet.label}] ${w}`));
-        }
-      }
-
-      if (allErrors.length) {
-        errorTable.style.display = 'block';
-        const tbody = errorTable.querySelector('tbody');
-        tbody.innerHTML = allErrors.map(err => `<tr><td style="color:red;">${App.utils.escapeHtml(String(err))}</td></tr>`).join('');
-      } else {
-        errorTable.style.display = 'none';
-      }
-
-      if (allWarnings.length) {
-        warningTable.style.display = 'block';
-        const tbody = warningTable.querySelector('tbody');
-        tbody.innerHTML = allWarnings.map(w => `<tr><td style="color:orange;">${App.utils.escapeHtml(String(w))}</td></tr>`).join('');
-      } else {
-        warningTable.style.display = 'none';
-      }
-    },
-    async exportExcel() {
-      try {
-        const response = await fetch(`${API_BASE}/import-export/export/excel`);
-        if (!response.ok) throw new Error('Export failed');
-        const blob = await response.blob();
-        App.utils.downloadBlob(blob, `排考结果_${App.utils.formatDate(new Date())}.xlsx`);
-        App.utils.showToast('Excel导出成功', 'success');
-      } catch { App.utils.showToast('Excel导出失败', 'error'); }
-    },
-    async exportJSON() {
-      try {
-        const response = await fetch(`${API_BASE}/import-export/export/json`);
-        if (!response.ok) throw new Error('Export failed');
-        const blob = await response.blob();
-        App.utils.downloadBlob(blob, `排考结果_${App.utils.formatDate(new Date())}.json`);
-        App.utils.showToast('JSON导出成功', 'success');
-      } catch { App.utils.showToast('JSON导出失败', 'error'); }
-    },
-    async exportSQL() {
-      try {
-        const response = await fetch(`${API_BASE}/import-export/export/sql`);
-        if (!response.ok) throw new Error('Export failed');
-        const blob = await response.blob();
-        App.utils.downloadBlob(blob, `排考结果_${App.utils.formatDate(new Date())}.sql`);
-        App.utils.showToast('SQL导出成功', 'success');
-      } catch { App.utils.showToast('SQL导出失败', 'error'); }
     },
 
     // --- Audit Logs ---
@@ -3054,7 +3064,7 @@ const App = {
         e.preventDefault();
         uploadZone.classList.remove('dragover');
         const files = e.dataTransfer.files;
-        if (files.length > 0) {
+        if (files.length > 0 && !App.importing) {
           const input = document.getElementById('importFileInput');
           const dt = new DataTransfer();
           dt.items.add(files[0]);

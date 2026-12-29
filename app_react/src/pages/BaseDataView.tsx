@@ -18,7 +18,6 @@ import {
   Eye,
   X,
 } from 'lucide-react';
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import type { BaseDataType } from '@/types';
 import {
   useTeachers,
@@ -51,49 +50,19 @@ import {
   useDeleteStudent,
 } from '@/hooks/useStudents';
 import { useMajors, useCreateMajor, useUpdateMajor, useDeleteMajor } from '@/hooks/useMajors';
-import { useTimeSlots, useCreateTimeSlot, useUpdateTimeSlot, useDeleteTimeSlot, usePeriodSelection } from '@/hooks/useTimeSlots';
+import { useTimeSlots, usePeriodSelection } from '@/hooks/useTimeSlots';
 import PeriodPicker from '@/components/PeriodPicker';
+import CourseFields from '@/components/CourseFields';
+import { courseRequest } from '@/components/courseForm';
 
-// ── Mock 数据（仅详情弹窗仍使用，后续可替换为真实 API）─────────────
-import {
-  teachers as mockTeachers,
-  classrooms as mockClassrooms,
-  courses as mockCourses,
-  classesData as mockClassesData,
-  students as mockStudents,
-  majors as mockMajors,
-  timeSlots as mockTimeSlots,
-  examSchedules,
-} from '@/data/mock';
-
-// ── 教师详情组件（接入 /api/teachers/{id}/exams）──────────────────
+import { getTeacherExams } from '@/api/teachers';
+import { getClassSchedule } from '@/api/results';
+import { fillTimeSlotTemplates } from '@/api/importExport';
 import apiClient, { requestError } from '@/api/client';
 import { useAccess } from '@/components/SessionGate';
-import { useMutation } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import { toast } from 'sonner';
 
-interface TeacherExamData {
-  teacher_id: number;
-  teacher_name: string;
-  current_slots: number;
-  max_slots: number;
-  fixed_count: number;
-  patrol_count: number;
-  fixed_exams: Array<{
-    exam_id: number;
-    course_name: string;
-    course_type: string;
-    exam_paper: string;
-    time_slot: string;
-    classroom_name: string;
-    date: string;
-  }>;
-  patrol_exams: Array<{
-    date: string;
-    time_slot: string;
-    remark: string;
-  }>;
-}
 
 // ── 教师详情表格（适配后端 API 返回的字段）─────────────────────
 interface TeacherExamRow {
@@ -108,15 +77,10 @@ interface TeacherExamRow {
 }
 
 function TeacherDetailContent({ teacherId, onClose }: { teacherId: number; onClose: () => void }) {
-  const [data, setData] = useState<TeacherExamData | null>(null);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    apiClient.get<{ code: number; data: TeacherExamData }>(`/teachers/${teacherId}/exams`)
-      .then(res => setData(res.data.data))
-      .catch(console.error)
-      .finally(() => setLoading(false));
-  }, [teacherId]);
+  const { data, isLoading: loading } = useQuery({
+    queryKey: ['teacherExams', teacherId],
+    queryFn: () => getTeacherExams(teacherId),
+  });
 
   if (loading) {
     return (
@@ -145,17 +109,23 @@ function TeacherDetailContent({ teacherId, onClose }: { teacherId: number; onClo
   }
 
   const name = data.teacher_name;
-  const total = data.fixed_count + data.patrol_count;
+  const patrols = new Map<string, TeacherExamRow>();
+  for (const exam of data.patrol_exams) {
+    const date = exam.exam_date || exam.date;
+    const time_slot = ['T1', 'T2'].includes(exam.slot_code) ? '上午' : '下午';
+    patrols.set(date + time_slot, { date, time_slot, course_name: '流动监考', classroom_name: '-' });
+  }
+  const total = data.fixed_count + patrols.size;
 
   // 将 fixed_exams 转换为表格行
   const fixedRows: TeacherExamRow[] = data.fixed_exams.map(exam => {
     // 将班级数组转换为字符串
     const classesStr = exam.assigned_classes && exam.assigned_classes.length > 0
-      ? exam.assigned_classes.map((c: any) => `${c.class_name}(${c.student_count}人)`).join('、')
+      ? exam.assigned_classes.map(c => `${c.class_name}(${c.student_count}人)`).join('、')
       : '-';
     
     return {
-      date: exam.date,
+      date: exam.exam_date || exam.date,
       time_slot: exam.time_slot,
       course_name: exam.course_name,
       course_type: exam.course_type,
@@ -166,13 +136,7 @@ function TeacherDetailContent({ teacherId, onClose }: { teacherId: number; onClo
     };
   });
 
-  // 将 patrol_exams 转换为表格行
-  const patrolRows: TeacherExamRow[] = data.patrol_exams.map(exam => ({
-    date: exam.date,
-    time_slot: exam.time_slot,
-    course_name: exam.remark || '流动监考',
-    classroom_name: '-',
-  }));
+  const patrolRows = [...patrols.values()];
 
   return (
     <>
@@ -193,7 +157,7 @@ function TeacherDetailContent({ teacherId, onClose }: { teacherId: number; onClo
         </div>
         <div className="glass-card rounded-xl p-3 text-center">
           <div className="text-xs text-[#8C959F] dark:text-[#8B949E]">流动监考</div>
-          <div className="font-display text-lg font-semibold text-[#6395C3]">{data.patrol_count} 场</div>
+          <div className="font-display text-lg font-semibold text-[#6395C3]">{patrols.size} 场</div>
         </div>
         <div className="glass-card rounded-xl p-3 text-center">
           <div className="text-xs text-[#8C959F] dark:text-[#8B949E]">总监考</div>
@@ -323,67 +287,54 @@ export default function BaseDataView() {
   const [editItem, setEditItem] = useState<Record<string, unknown> | null>(null);
 
   const current = tabStates[activeTab];
+  // 搜索只筛选当前列表，编辑时关联的专业和班级仍需完整选项。
+  const searchParams = (tab: BaseDataType) =>
+    activeTab === tab && current.search ? { search: current.search, all: true } : { all: true };
 
   // ── 根据 activeTab 切换对应 hook ─────────────────────────────
   // teachers（获取全量数据，前端分页切片显示）
-  const teachersQuery = useTeachers(
-    current.search ? { search: current.search, all: true } : { all: true }
-  );
+  const teachersQuery = useTeachers(searchParams('teachers'));
   const createTeacher = useCreateTeacher();
   const updateTeacher = useUpdateTeacher();
   const deleteTeacher = useDeleteTeacher();
 
   // classrooms（获取全量数据，前端分页切片显示）
-  const classroomsQuery = useClassrooms(
-    current.search ? { search: current.search, all: true } : { all: true }
-  );
+  const classroomsQuery = useClassrooms(searchParams('classrooms'));
   const createClassroom = useCreateClassroom();
   const updateClassroom = useUpdateClassroom();
   const deleteClassroom = useDeleteClassroom();
 
   // courses（获取全量数据，前端分页切片显示）
-  const coursesQuery = useCourses(
-    current.search ? { search: current.search, all: true } : { all: true }
-  );
+  const coursesQuery = useCourses(searchParams('courses'));
   const createCourse = useCreateCourse();
   const updateCourse = useUpdateCourse();
   const deleteCourse = useDeleteCourse();
 
   // classes（获取全量数据，前端分页切片显示）
-  const classesQuery = useClasses(
-    current.search ? { search: current.search, all: true } : { all: true }
-  );
+  const classesQuery = useClasses(searchParams('classes'));
   const createClass = useCreateClass();
   const updateClass = useUpdateClass();
   const deleteClass = useDeleteClass();
 
   // students（获取全量数据，前端分页切片显示）
-  const studentsQuery = useStudents(
-    current.search ? { search: current.search, all: true } : { all: true }
-  );
+  const studentsQuery = useStudents(searchParams('students'));
   const createStudent = useCreateStudent();
   const updateStudent = useUpdateStudent();
   const deleteStudent = useDeleteStudent();
 
   // majors（获取全量数据，前端分页切片显示）
-  const majorsQuery = useMajors(
-    current.search ? { search: current.search, all: true } : { all: true }
-  );
+  const majorsQuery = useMajors(searchParams('majors'));
   const createMajor = useCreateMajor();
   const updateMajor = useUpdateMajor();
   const deleteMajor = useDeleteMajor();
 
   // time-slots（不分页，无搜索）
   const calendar = usePeriodSelection();
-  const timeSlotsQuery = useTimeSlots(calendar.period?.id, !calendar.isLoading && !calendar.error && (!calendar.periods.length || !!calendar.period));
-  const createTimeSlot = useCreateTimeSlot();
-  const updateTimeSlot = useUpdateTimeSlot();
-  const deleteTimeSlot = useDeleteTimeSlot();
+  // 各批次都附带相同周模板。编辑课程仅读取模板，不替用户切换考试批次。
+  const slotPeriod = calendar.period ?? (activeTab === 'courses' && showEditDialog ? calendar.periods[0] : undefined);
+  const timeSlotsQuery = useTimeSlots(slotPeriod?.id, !calendar.isLoading && !calendar.error && (!calendar.periods.length || !!slotPeriod));
   const fillTemplates = useMutation({
-    mutationFn: async () => {
-      const { data } = await apiClient.post<{ message: string }>('/import-export/init-time-slots');
-      return data.message;
-    },
+    mutationFn: fillTimeSlotTemplates,
     onSuccess: message => {
       toast.success(message);
       timeSlotsQuery.refetch();
@@ -413,21 +364,21 @@ export default function BaseDataView() {
       case 'classes': return { create: createClass, update: updateClass, delete: deleteClass };
       case 'students': return { create: createStudent, update: updateStudent, delete: deleteStudent };
       case 'majors': return { create: createMajor, update: updateMajor, delete: deleteMajor };
-      case 'time-slots': return { create: createTimeSlot, update: updateTimeSlot, delete: deleteTimeSlot };
+      case 'time-slots': return null;
     }
   })();
 
-  const currentData: Record<string, unknown>[] = currentQuery.data ?? [];
+  const currentData: Record<string, unknown>[] = (currentQuery.data ?? []).map(item => ({ ...item }));
+  const saving = currentMutations?.create.isPending || currentMutations?.update.isPending;
+  const editingCourse = activeTab === 'courses' && editItem
+    ? coursesQuery.data?.find(course => course.id === editItem.id) : undefined;
 
   // 前端分页切片（基于全量数据 currentData）
   const startIndex = (current.page - 1) * ITEMS_PER_PAGE;
   const endIndex = startIndex + ITEMS_PER_PAGE;
   const paginatedData = currentData.slice(startIndex, endIndex);
 
-  // 后端返回总条数（带分页时）
-  const totalCount = (currentQuery.data && 'total' in currentQuery.data
-    ? (currentQuery.data as any).total
-    : currentData.length) as number;
+  const totalCount = currentData.length;
 
   const totalPages = Math.ceil(totalCount / ITEMS_PER_PAGE);
   const isLoading = currentQuery.isLoading;
@@ -459,13 +410,80 @@ export default function BaseDataView() {
   };
 
   const handleDelete = () => {
-    if (!isAdmin || !editItem?.id) return;
+    if (!isAdmin || !editItem?.id || !currentMutations) return;
     currentMutations.delete.mutate(editItem.id as number, {
       onSuccess: () => {
         setShowDeleteConfirm(false);
         setEditItem(null);
       },
     });
+  };
+
+  const saveChanges = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!canWrite || !currentMutations || saving) return;
+    const id = Number(editItem?.id);
+    const fields = new FormData(event.currentTarget);
+    const field = (name: string) => String(fields.get(name) ?? '').trim();
+    const name = field('name');
+    if (!name) return toast.warning('请填写名称或姓名。');
+    const callbacks = {
+      onSuccess: () => {
+        toast.success(id ? '修改已保存' : '新增成功');
+        setShowEditDialog(false);
+        setEditItem(null);
+      },
+      onError: (error: Error) => toast.error(requestError(error, '保存失败，请核对输入字段。'), { id: 'access-denied' }),
+    };
+    switch (activeTab) {
+      case 'teachers': {
+        const teacher_type = field('teacher_type') === 'part_time' ? 'part_time' as const : 'full_time' as const;
+        const payload = { name, teacher_type, max_slots: Number(field('max_slots')) };
+        if (id) updateTeacher.mutate({ id, payload }, callbacks);
+        else createTeacher.mutate(payload, callbacks);
+        break;
+      }
+      case 'classrooms': {
+        const room_type = field('room_type') === 'lecture' ? 'lecture' as const : 'regular' as const;
+        const payload = { name, capacity: Number(field('capacity')), building: field('building'),
+          floor: Number(field('floor') || 1), room_type };
+        if (id) updateClassroom.mutate({ id, payload }, callbacks);
+        else createClassroom.mutate(payload, callbacks);
+        break;
+      }
+      case 'courses': {
+        if (editItem && !editingCourse) return toast.warning('该课程已变化，请刷新后重试。');
+        try {
+          const request = courseRequest(fields, classesQuery.data ?? [], timeSlotsQuery.data ?? [], editingCourse);
+          if (request.mode === 'update') updateCourse.mutate({ id: request.id, payload: request.payload }, callbacks);
+          else createCourse.mutate(request.payload, callbacks);
+        } catch (error) {
+          toast.warning(error instanceof Error ? error.message : '请核对课程信息。');
+        }
+        break;
+      }
+      case 'majors': {
+        if (id) updateMajor.mutate({ id, payload: { name } }, callbacks);
+        else createMajor.mutate({ name }, callbacks);
+        break;
+      }
+      case 'classes': {
+        const payload = { name, major_id: Number(field('relation')),
+          grade: Number(field('grade')), student_count: Number(field('student_count')) };
+        if (!payload.major_id) return toast.warning('请选择所属专业。');
+        if (id) updateClass.mutate({ id, payload }, callbacks);
+        else createClass.mutate(payload, callbacks);
+        break;
+      }
+      case 'students': {
+        const payload = { name, student_no: field('student_no'), class_id: Number(field('relation')) };
+        if (!payload.class_id) return toast.warning('请选择所属班级。');
+        if (!payload.student_no) return toast.warning('请填写学号。');
+        if (id) updateStudent.mutate({ id, payload }, callbacks);
+        else createStudent.mutate(payload, callbacks);
+        break;
+      }
+    }
   };
 
   const handleRefresh = () => {
@@ -480,7 +498,7 @@ export default function BaseDataView() {
   const getStats = () => {
     switch (activeTab) {
       case 'teachers': {
-        const list = currentData as any[];
+        const list = teachersQuery.data ?? [];
         return [
           { label: '总记录数', value: totalCount },
           { label: '专任教师', value: list.filter((t) => t.teacher_type === 'full_time').length },
@@ -489,7 +507,7 @@ export default function BaseDataView() {
         ];
       }
       case 'classrooms': {
-        const list = currentData as any[];
+        const list = classroomsQuery.data ?? [];
         const totalCap = list.reduce((s, c) => s + (c.capacity ?? 0), 0);
         return [
           { label: '总记录数', value: totalCount },
@@ -499,7 +517,7 @@ export default function BaseDataView() {
         ];
       }
       case 'courses': {
-        const list = currentData as any[];
+        const list = coursesQuery.data ?? [];
         return [
           { label: '总记录数', value: totalCount },
           { label: '公共课', value: list.filter((c) => c.course_type === 'public').length },
@@ -579,10 +597,10 @@ export default function BaseDataView() {
       case 'students':
         return [
           { key: 'id', label: 'ID', width: '60px' },
-          { key: 'student_id', label: '学号' },
+          { key: 'student_no', label: '学号' },
           { key: 'name', label: '姓名' },
           { key: 'class_name', label: '班级' },
-          { key: 'major', label: '专业' },
+          { key: 'grade', label: '年级' },
           { key: 'actions', label: '操作', width: '120px' },
         ];
       case 'majors':
@@ -800,10 +818,6 @@ export default function BaseDataView() {
                 ) : (
                   <button
                     onClick={() => {
-                      if (activeTab === 'courses') {
-                        alert('课程管理暂不支持单独添加，请通过导入导出模块进行配置');
-                        return;
-                      }
                       setEditItem(null);
                       setShowEditDialog(true);
                     }}
@@ -1009,46 +1023,48 @@ export default function BaseDataView() {
       </div>
 
       {/* Edit Dialog */}
-      {canWrite && showEditDialog && (
+      {canWrite && currentMutations && showEditDialog && (
         <div className="fixed inset-0 z-50 flex items-center justify-center">
           <div
             className="absolute inset-0 bg-black/20 backdrop-blur-sm"
-            onClick={() => { setShowEditDialog(false); setEditItem(null); }}
+            onClick={() => { if (!saving) { setShowEditDialog(false); setEditItem(null); } }}
           />
-          <div className="relative glass-card rounded-3xl p-6 w-[480px] max-w-[90vw] animate-in fade-in zoom-in-95 duration-200">
+          <form role="dialog" aria-modal="true" onSubmit={saveChanges}
+            aria-label={(editItem ? '编辑' : '新增') + navItems.find(n => n.key === activeTab)?.label}
+            className="relative glass-card rounded-3xl p-6 w-[480px] max-w-[90vw] max-h-[92dvh] overflow-y-auto animate-in fade-in zoom-in-95 duration-200">
             <h3 className="font-display text-lg font-medium text-[#1F2328] dark:text-[#E6EDF3] mb-4">
               {editItem ? '编辑' : '新增'}{' '}
               {navItems.find((n) => n.key === activeTab)?.label}
             </h3>
-            <div className="space-y-4">
+            <fieldset className="space-y-4" disabled={saving}>
               {/* 教师：姓名、类型、最大监考数 */}
               {activeTab === 'teachers' && (
                 <>
                   <div>
-                    <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">姓名</label>
+                    <label htmlFor="edit-name" className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">姓名</label>
                     <input
                       type="text"
-                      id="edit-name"
+                      id="edit-name" name="name" required maxLength={50}
                       className="form-input-glass rounded-xl w-full"
                       defaultValue={editItem ? String(editItem.name ?? '') : ''}
                     />
                   </div>
                   <div>
-                    <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">类型</label>
+                    <label htmlFor="edit-teacher-type" className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">类型</label>
                     <select
-                      id="edit-teacher-type"
+                      id="edit-teacher-type" name="teacher_type"
                       className="form-input-glass rounded-xl w-full bg-transparent"
-                      defaultValue={editItem ? (editItem.teacher_type === 'full_time' ? '专任' : '兼任') : '专任'}
+                      defaultValue={editItem ? String(editItem.teacher_type) : 'full_time'}
                     >
-                      <option value="专任">专任</option>
-                      <option value="兼任">兼任</option>
+                      <option value="full_time">专任</option>
+                      <option value="part_time">兼任</option>
                     </select>
                   </div>
                   <div>
-                    <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">最大监考数</label>
+                    <label htmlFor="edit-max-slots" className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">最大监考数</label>
                     <input
                       type="number"
-                      id="edit-max-slots"
+                      id="edit-max-slots" name="max_slots" min={0} required
                       className="form-input-glass rounded-xl w-full"
                       defaultValue={editItem ? String(editItem.max_slots ?? 0) : '0'}
                     />
@@ -1059,116 +1075,94 @@ export default function BaseDataView() {
               {activeTab === 'classrooms' && (
                 <>
                   <div>
-                    <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">名称</label>
+                    <label htmlFor="edit-room-name" className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">名称</label>
                     <input
                       type="text"
-                      id="edit-room-name"
+                      id="edit-room-name" name="name" required maxLength={50}
                       className="form-input-glass rounded-xl w-full"
                       defaultValue={editItem ? String(editItem.name ?? '') : ''}
                     />
                   </div>
                   <div>
-                    <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">容量</label>
+                    <label htmlFor="edit-room-capacity" className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">容量</label>
                     <input
                       type="number"
-                      id="edit-room-capacity"
+                      id="edit-room-capacity" name="capacity" required min={1}
                       className="form-input-glass rounded-xl w-full"
                       defaultValue={editItem ? String(editItem.capacity ?? '') : ''}
                     />
                   </div>
                   <div>
-                    <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">教学楼</label>
+                    <label htmlFor="edit-room-building" className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">教学楼</label>
                     <input
                       type="text"
-                      id="edit-room-building"
+                      id="edit-room-building" name="building" maxLength={50}
                       className="form-input-glass rounded-xl w-full"
                       defaultValue={editItem ? String(editItem.building ?? '') : ''}
                     />
                   </div>
                   <div>
-                    <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">楼层</label>
+                    <label htmlFor="edit-room-floor" className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">楼层</label>
                     <input
                       type="number"
-                      id="edit-room-floor"
+                      id="edit-room-floor" name="floor" min={1} max={20}
                       className="form-input-glass rounded-xl w-full"
                       defaultValue={editItem ? String(editItem.floor ?? '') : ''}
                     />
                   </div>
                   <div>
-                    <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">类型</label>
+                    <label htmlFor="edit-room-type" className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">类型</label>
                     <select
-                      id="edit-room-type"
+                      id="edit-room-type" name="room_type"
                       className="form-input-glass rounded-xl w-full bg-transparent"
-                      defaultValue={
-                        editItem
-                          ? (editItem.room_type === 'regular' ? '普通' : editItem.room_type === 'lecture' ? '阶梯' : '普通')
-                          : '普通'
-                      }
+                      defaultValue={editItem ? String(editItem.room_type) : 'regular'}
                     >
-                      <option value="普通">普通</option>
-                      <option value="阶梯">阶梯</option>
+                      <option value="regular">普通</option>
+                      <option value="lecture">阶梯</option>
                     </select>
                   </div>
                 </>
               )}
-              {/* 课程：名称、类型、AB卷 */}
               {activeTab === 'courses' && (
-                <>
-                  <div>
-                    <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">课程名称</label>
-                    <input
-                      type="text"
-                      id="edit-course-name"
-                      className="form-input-glass rounded-xl w-full"
-                      defaultValue={editItem ? String(editItem.name ?? '') : ''}
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">类型</label>
-                    <select
-                      id="edit-course-type"
-                      className="form-input-glass rounded-xl w-full bg-transparent"
-                      defaultValue={editItem ? (editItem.course_type === 'public' ? '公共课' : '专业课') : '专业课'}
-                    >
-                      <option value="专业课">专业课</option>
-                      <option value="公共课">公共课</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">AB卷</label>
-                    <select
-                      id="edit-course-ab"
-                      className="form-input-glass rounded-xl w-full bg-transparent"
-                      defaultValue={editItem ? (editItem.needs_ab ? '是' : '否') : '否'}
-                    >
-                      <option value="否">否</option>
-                      <option value="是">是</option>
-                    </select>
-                  </div>
-                </>
+                editItem && !editingCourse ? <p role="alert">该课程已变化，请刷新后重试。</p> :
+                <CourseFields course={editingCourse} classes={classesQuery.data ?? []}
+                  slots={timeSlotsQuery.data ?? []} classesStatus={classesQuery.status}
+                  slotsStatus={calendar.error ? 'error' : timeSlotsQuery.status} />
               )}
               {/* 专业：名称 */}
               {activeTab === 'majors' && (
                 <>
                   <div>
-                    <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">专业名称</label>
+                    <label htmlFor="edit-major-name" className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">专业名称</label>
                     <input
                       type="text"
-                      id="edit-major-name"
+                      id="edit-major-name" name="name" required maxLength={100}
                       className="form-input-glass rounded-xl w-full"
                       defaultValue={editItem ? String(editItem.name ?? '') : ''}
                     />
                   </div>
                 </>
               )}
-              {/* 其他类型：动态生成输入框 */}
-              {activeTab !== 'teachers' && activeTab !== 'classrooms' && activeTab !== 'courses' && activeTab !== 'majors' && currentColumns
-                .filter((c) => c.key !== 'actions' && c.key !== 'id')
+              {(activeTab === 'classes' || activeTab === 'students') && (
+                <label className="block text-sm">{activeTab === 'classes' ? '所属专业' : '所属班级'}
+                  <select className="form-input-glass rounded-xl w-full mt-1" id="edit-relation" name="relation" required
+                    defaultValue={String((activeTab === 'classes' ? editItem?.major_id : editItem?.class_id) ?? '')}>
+                    <option value="">请选择</option>
+                    {(activeTab === 'classes' ? majorsQuery.data : classesQuery.data)?.map(item =>
+                      <option key={item.id} value={item.id}>{item.name}{'grade' in item ? ' · ' + item.grade + ' 年级' : ''} · #{item.id}</option>)}
+                  </select>
+                </label>
+              )}
+              {(activeTab === 'classes' || activeTab === 'students') && currentColumns
+                .filter(c => (activeTab === 'classes' ? ['name', 'grade', 'student_count'] : ['student_no', 'name']).includes(c.key))
                 .map((col) => (
                   <div key={col.key}>
-                    <label className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">{col.label}</label>
+                    <label htmlFor={`edit-${col.key}`} className="block text-sm text-[#8C959F] dark:text-[#8B949E] mb-1.5">{col.label}</label>
                     <input
-                      type="text"
+                      name={col.key} required={col.key !== 'student_count'}
+                      type={col.key === 'grade' || col.key === 'student_count' ? 'number' : 'text'}
+                      min={col.key === 'grade' ? 1 : 0} max={col.key === 'grade' ? 4 : undefined}
+                      maxLength={col.key === 'student_no' ? 30 : 50}
                       id={`edit-${col.key}`}
                       className="form-input-glass rounded-xl w-full"
                       placeholder={`请输入${col.label}`}
@@ -1176,102 +1170,26 @@ export default function BaseDataView() {
                     />
                   </div>
                 ))}
-            </div>
+            </fieldset>
             <div className="flex justify-end gap-3 mt-6">
-              <button
+              <button type="button" disabled={saving}
                 onClick={() => { setShowEditDialog(false); setEditItem(null); }}
                 className="px-4 py-2 text-sm text-[#8C959F] dark:text-[#8B949E] hover:text-[#1F2328] dark:text-[#E6EDF3] transition-colors"
               >
                 取消
               </button>
-              <button
-                onClick={() => {
-                  const isNew = !editItem?.id;
-                  const payload: Record<string, unknown> = {};
-
-                  // 教师：读取专用表单字段
-                  if (activeTab === 'teachers') {
-                    const nameInput = document.getElementById('edit-name') as HTMLInputElement;
-                    const teacherTypeSelect = document.getElementById('edit-teacher-type') as HTMLSelectElement;
-                    const maxSlotsInput = document.getElementById('edit-max-slots') as HTMLInputElement;
-                    payload.name = nameInput?.value ?? '';
-                    payload.teacher_type = teacherTypeSelect?.value ?? '专任';
-                    payload.max_slots = Number(maxSlotsInput?.value ?? 0);
-                  }
-
-                  // 教室：读取专用表单字段（类型下拉需转换）
-                  if (activeTab === 'classrooms') {
-                    const nameInput = document.getElementById('edit-room-name') as HTMLInputElement;
-                    const capacityInput = document.getElementById('edit-room-capacity') as HTMLInputElement;
-                    const buildingInput = document.getElementById('edit-room-building') as HTMLInputElement;
-                    const floorInput = document.getElementById('edit-room-floor') as HTMLInputElement;
-                    const typeSelect = document.getElementById('edit-room-type') as HTMLSelectElement;
-                    payload.name = nameInput?.value ?? '';
-                    payload.capacity = Number(capacityInput?.value ?? 0);
-                    payload.building = buildingInput?.value ?? '';
-                    payload.floor = Number(floorInput?.value ?? 0);
-                    // 类型：中文→后端枚举
-                    payload.room_type = typeSelect?.value === '阶梯' ? 'lecture' : 'regular';
-                  }
-
-                  // 课程：读取专用表单字段（类型、AB卷需转换）
-                  if (activeTab === 'courses') {
-                    const nameInput = document.getElementById('edit-course-name') as HTMLInputElement;
-                    const typeSelect = document.getElementById('edit-course-type') as HTMLSelectElement;
-                    const abSelect = document.getElementById('edit-course-ab') as HTMLSelectElement;
-                    payload.name = nameInput?.value ?? '';
-                    payload.course_type = typeSelect?.value === '公共课' ? 'public' : 'major';
-                    payload.needs_ab = abSelect?.value === '是';
-                  }
-
-                  // 专业：读取专用表单字段（只有名称）
-                  if (activeTab === 'majors') {
-                    const nameInput = document.getElementById('edit-major-name') as HTMLInputElement;
-                    payload.name = nameInput?.value ?? '';
-                  }
-
-                  // 其他类型：从动态表单读取（input 已加上 id="edit-{key}"）
-                  if (activeTab !== 'teachers' && activeTab !== 'classrooms' && activeTab !== 'courses' && activeTab !== 'majors') {
-                    currentColumns
-                      .filter((c) => c.key !== 'actions' && c.key !== 'id')
-                      .forEach((col) => {
-                        const input = document.getElementById(`edit-${col.key}`) as HTMLInputElement;
-                        if (input) payload[col.key] = input.value;
-                      });
-                  }
-
-                  if (isNew) {
-                    // 新增模式
-                    currentMutations.create.mutate(payload as any, {
-                      onSuccess: () => {
-                        setShowEditDialog(false);
-                        setEditItem(null);
-                      },
-                    });
-                  } else {
-                    // 编辑模式
-                    currentMutations.update.mutate(
-                      { id: editItem.id as number, payload: payload },
-                      {
-                        onSuccess: () => {
-                          setShowEditDialog(false);
-                          setEditItem(null);
-                        },
-                      }
-                    );
-                  }
-                }}
-                disabled={currentMutations.create.isPending || currentMutations.update.isPending}
+              <button type="submit"
+                disabled={saving || (activeTab === 'courses' && !!editItem && !editingCourse)}
                 className="btn-amber text-sm disabled:opacity-50"
               >
-                {currentMutations.create.isPending || currentMutations.update.isPending ? '保存中...' : '确定'}
+                {saving ? '保存中...' : '确定'}
               </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
 
-      {/* Detail Dialog — 教师接入 /exams 接口，其他仍用 mock */}
+      {/* 基础数据详情 */}
       {showDetailDialog && editItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
           <div
@@ -1289,7 +1207,7 @@ export default function BaseDataView() {
             {(activeTab === 'students' || activeTab === 'time-slots') && (
               <>
                   <h3 className="font-display text-lg font-medium text-[#1F2328] dark:text-[#E6EDF3] mb-4">
-                    {String(editItem.name || editItem.student_id || editItem.code || '')} 详情
+                    {String(editItem.name || editItem.student_no || editItem.code || '')} 详情
                   </h3>
                   <div className="space-y-2 text-sm text-[#8C959F] dark:text-[#8B949E]">
                     {Object.entries(editItem).filter(([k]) => k !== 'actions').map(([k, v]) => (
@@ -1308,7 +1226,7 @@ export default function BaseDataView() {
         </div>
       )}
       {/* Delete Confirm Dialog */}
-      {isAdmin && showDeleteConfirm && editItem && (
+      {isAdmin && currentMutations && showDeleteConfirm && editItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center">
           <div
             className="absolute inset-0 bg-black/20 backdrop-blur-sm"
@@ -1320,7 +1238,7 @@ export default function BaseDataView() {
             </div>
             <h3 className="font-display text-lg font-medium text-[#1F2328] dark:text-[#E6EDF3] mb-2">确认删除？</h3>
             <p className="text-sm text-[#8C959F] dark:text-[#8B949E] mb-6">
-              您即将删除 <span className="text-[#C27A63] font-medium">{String(editItem.name || editItem.student_id || editItem.code || '')}</span>，此操作不可撤销。
+              您即将删除 <span className="text-[#C27A63] font-medium">{String(editItem.name || editItem.student_no || editItem.code || '')}</span>，此操作不可撤销。
             </p>
             <div className="flex justify-center gap-3">
               <button
@@ -1348,46 +1266,6 @@ export default function BaseDataView() {
 
 /* ===================== Detail Dialog Components ===================== */
 
-function DetailTable({ exams }: { exams: typeof examSchedules }) {
-  return (
-    <table className="w-full text-xs">
-      <thead>
-        <tr className="bg-[#F9FAFB] dark:bg-[#21262D]/80">
-          <th className="px-2 py-2 text-left font-medium text-[#8C959F] dark:text-[#8B949E]">日期</th>
-          <th className="px-2 py-2 text-left font-medium text-[#8C959F] dark:text-[#8B949E]">时段</th>
-          <th className="px-2 py-2 text-left font-medium text-[#8C959F] dark:text-[#8B949E]">课程</th>
-          <th className="px-2 py-2 text-left font-medium text-[#8C959F] dark:text-[#8B949E]">类型</th>
-          <th className="px-2 py-2 text-left font-medium text-[#8C959F] dark:text-[#8B949E]">AB卷</th>
-          <th className="px-2 py-2 text-left font-medium text-[#8C959F] dark:text-[#8B949E]">分配教室</th>
-          <th className="px-2 py-2 text-left font-medium text-[#8C959F] dark:text-[#8B949E]">总人数</th>
-        </tr>
-      </thead>
-      <tbody className="divide-y divide-[#F3F4F6]">
-        {exams.length === 0 ? (
-          <tr>
-            <td colSpan={7} className="px-2 py-6 text-center text-[#C8CDD3] dark:text-[#484F58]">暂无安排</td>
-          </tr>
-        ) : (
-          exams.map((e, i) => (
-            <tr key={i} className="data-table-row">
-              <td className="px-2 py-2 text-[#1F2328] dark:text-[#E6EDF3]">{e.date}</td>
-              <td className="px-2 py-2 text-[#8C959F] dark:text-[#8B949E]">{e.timeSlot}</td>
-              <td className="px-2 py-2 text-[#1F2328] dark:text-[#E6EDF3] font-medium">{e.courseName}</td>
-              <td className="px-2 py-2">
-                <span className={`inline-flex px-1.5 py-0.5 rounded-full text-[10px] ${e.courseType === '公共课' ? 'bg-[#6395C3]/10 text-[#6395C3]' : 'bg-[#D4A373]/10 text-[#D4A373]'}`}>
-                  {e.courseType}
-                </span>
-              </td>
-              <td className="px-2 py-2 text-[#8C959F] dark:text-[#8B949E]">{e.examPaper}</td>
-              <td className="px-2 py-2 text-[#8C959F] dark:text-[#8B949E]">{e.classroomName}</td>
-              <td className="px-2 py-2 text-[#1F2328] dark:text-[#E6EDF3]">{e.studentCount}</td>
-            </tr>
-          ))
-        )}
-      </tbody>
-    </table>
-  );
-}
 
 function ClassroomDetailDialog({ classroom, onClose }: { classroom: Record<string, unknown>; onClose: () => void }) {
   const classroomId = Number(classroom.id || 0);
@@ -1417,7 +1295,7 @@ function ClassroomDetailDialog({ classroom, onClose }: { classroom: Record<strin
       setLoading(false);
       return;
     }
-    apiClient.get<{ code: number; data: any }>(`/classrooms/${classroomId}/exams`)
+    apiClient.get<{ code: number; data: NonNullable<typeof data> }>(`/classrooms/${classroomId}/exams`)
       .then(res => setData(res.data.data))
       .catch(console.error)
       .finally(() => setLoading(false));
@@ -1563,7 +1441,7 @@ function CourseDetailDialog({ course, onClose }: { course: Record<string, unknow
           row_span: 1,
         });
       } else {
-        exams.forEach((exam: any, idx: number) => {
+        exams.forEach((exam, idx: number) => {
           rows.push({
             class_id: c.class_id,
             class_name: c.class_name,
@@ -1579,7 +1457,7 @@ function CourseDetailDialog({ course, onClose }: { course: Record<string, unknow
 
   useEffect(() => {
     if (!courseId) { setLoading(false); return; }
-    apiClient.get<{ code: number; data: any }>(`/courses/${courseId}/exams`)
+    apiClient.get<{ code: number; data: NonNullable<typeof data> }>(`/courses/${courseId}/exams`)
       .then(res => setData(res.data.data))
       .catch(console.error)
       .finally(() => setLoading(false));
@@ -1722,8 +1600,12 @@ function CourseDetailDialog({ course, onClose }: { course: Record<string, unknow
 
 function ClassDetailDialog({ cls, onClose }: { cls: Record<string, unknown>; onClose: () => void }) {
   const name = String(cls.name || '');
-  const studentCount = Number(cls.studentCount || 0);
-  const classExams = examSchedules.filter((e) => e.classNames.some((cn) => name.includes(cn.split('级')[1]?.split('班')[0] ? name.split('班')[0] : name)));
+  const studentCount = Number(cls.student_count || 0);
+  const { data, isLoading, error } = useQuery({
+    queryKey: ['classSchedule', cls.id],
+    queryFn: () => getClassSchedule(Number(cls.id)),
+  });
+  const classExams = data?.exams ?? [];
   return (
     <>
       <div className="flex items-center justify-between mb-5">
@@ -1739,7 +1621,7 @@ function ClassDetailDialog({ cls, onClose }: { cls: Record<string, unknown>; onC
       </div>
       <div className="glass-card rounded-2xl p-4">
         <h4 className="text-sm font-medium text-[#1F2328] dark:text-[#E6EDF3] mb-3">考试安排 ({classExams.length} 场)</h4>
-        {classExams.length === 0 ? (
+        {isLoading ? <p>正在读取考试安排…</p> : error ? <p>无法读取该班级的考试安排。</p> : classExams.length === 0 ? (
           <p className="text-sm text-[#C8CDD3] dark:text-[#484F58] py-4 text-center">暂无考试安排。</p>
         ) : (
           <table className="w-full text-xs">
@@ -1747,19 +1629,19 @@ function ClassDetailDialog({ cls, onClose }: { cls: Record<string, unknown>; onC
               <tr className="bg-[#F9FAFB] dark:bg-[#21262D]/80">
                 <th className="px-2 py-2 text-left font-medium text-[#8C959F] dark:text-[#8B949E]">考试时间</th>
                 <th className="px-2 py-2 text-left font-medium text-[#8C959F] dark:text-[#8B949E]">教室</th>
-                <th className="px-2 py-2 text-left font-medium text-[#8C959F] dark:text-[#8B949E]">涉考人数</th>
+                <th className="px-2 py-2 text-left font-medium text-[#8C959F] dark:text-[#8B949E]">课程</th>
                 <th className="px-2 py-2 text-left font-medium text-[#8C959F] dark:text-[#8B949E]">监考教师</th>
-                <th className="px-2 py-2 text-left font-medium text-[#8C959F] dark:text-[#8B949E]">人数</th>
+                <th className="px-2 py-2 text-left font-medium text-[#8C959F] dark:text-[#8B949E]">卷别</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#F3F4F6]">
               {classExams.map((e, i) => (
                 <tr key={i} className="data-table-row">
-                  <td className="px-2 py-2 text-[#8C959F] dark:text-[#8B949E] whitespace-nowrap">{e.date} {e.timeSlot}</td>
-                  <td className="px-2 py-2 text-[#1F2328] dark:text-[#E6EDF3]">{e.classroomName}</td>
-                  <td className="px-2 py-2 text-[#1F2328] dark:text-[#E6EDF3]">{e.studentCount}</td>
-                  <td className="px-2 py-2 text-[#8C959F] dark:text-[#8B949E]">{e.fixedTeachers.join(', ')}</td>
-                  <td className="px-2 py-2 text-[#1F2328] dark:text-[#E6EDF3]">{e.studentCount}</td>
+                  <td className="px-2 py-2 text-[#8C959F] dark:text-[#8B949E] whitespace-nowrap">{e.exam_date || e.day_name} {e.time_range}</td>
+                  <td className="px-2 py-2 text-[#1F2328] dark:text-[#E6EDF3]">{e.classroom_name}</td>
+                  <td className="px-2 py-2 text-[#1F2328] dark:text-[#E6EDF3]">{e.course_name}</td>
+                  <td className="px-2 py-2 text-[#8C959F] dark:text-[#8B949E]">{e.teacher_names.join(', ')}</td>
+                  <td className="px-2 py-2 text-[#1F2328] dark:text-[#E6EDF3]">{e.exam_label || '-'}</td>
                 </tr>
               ))}
             </tbody>

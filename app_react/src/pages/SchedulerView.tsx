@@ -33,7 +33,6 @@ import { usePeriodSelection } from '@/hooks/useTimeSlots';
 import { courseScope, versionKind } from '@/api/versionPolicy';
 import PeriodPicker from '@/components/PeriodPicker';
 import { useSchedulerStatus } from '@/hooks/useScheduler';
-import type { Course } from '@/types';
 
 export default function SchedulerView() {
   // 排考配置状态
@@ -142,7 +141,7 @@ export default function SchedulerView() {
   }, [serverConfig]);
 
   // 转换后端数据为前端格式
-  const courses: Course[] = (coursesData?.items || []).filter(c => !('is_active' in c) || c.is_active !== false).map((c) => ({
+  const courses = (coursesData?.items || []).filter(c => c.is_active !== false).map((c) => ({
     ...c,
     // 后端 course_type (public/major) -> 前端 type (公共课/专业课)
     type: c.course_type === 'public' ? '公共课' : '专业课',
@@ -164,7 +163,7 @@ export default function SchedulerView() {
   const runSchedulerMutation = useMutation({
     mutationFn: runScheduler,
     onSuccess: updateJob,
-    onError: (error: any) => {
+    onError: (error) => {
       setIsRunning(false);
       setShowResults(false);
       setSchedulerResult(null);
@@ -227,8 +226,7 @@ export default function SchedulerView() {
   };
 
   const filteredCourses = courses.filter((c) =>
-    c.name.toLowerCase().includes(filterText.toLowerCase()) ||
-    c.code?.toLowerCase().includes(filterText.toLowerCase())
+    c.name.toLowerCase().includes(filterText.toLowerCase())
   );
 
   const toggleCourse = (id: number) => {
@@ -686,7 +684,7 @@ function ScheduleDetailModal({ open, onClose, result }: {
   const versionId = result?.version_id;
   const [expandedSlots, setExpandedSlots] = useState<Set<string>>(new Set());
 
-  const { data: matrixData, isLoading } = useQuery<OverviewMatrixResponse>({
+  const { data: matrixData, isLoading, isError } = useQuery<OverviewMatrixResponse>({
     queryKey: ['scheduleDetailMatrix', versionId],
     queryFn: () => getExamOverviewMatrix(versionId),
     enabled: open && Boolean(versionId),
@@ -696,81 +694,34 @@ function ScheduleDetailModal({ open, onClose, result }: {
   const slotsData = useMemo(() => {
     if (!matrixData?.matrix) return [];
 
-    const slots: Array<{
-      key: string;
-      dayName: string;
-      slotCode: string;
-      timeRange: string;
-      dateLabel?: string;
-      exams: Array<{
-        courseName: string;
-        courseType: string;
-        examLabel: string;
-        classroomName: string;
-        capacity: number;
-        totalStudents: number;
-        classNames: string[];
-        teacherNames: string[];
-      }>;
-    }> = [];
-
-    const slotOrder = ['T1', 'T2', 'T3', 'T4'];
-    // 矩阵键现在是 ISO 日期字符串，按字典序排序即日期序
-    const dateKeys = Object.keys(matrixData.matrix).sort();
-
-    dateKeys.forEach((dateKey) => {
-      const dayData = matrixData.matrix[dateKey];
-      if (!dayData) return;
-      slotOrder.forEach((slot) => {
-        const exams = dayData[slot] || [];
-        if (exams.length > 0) {
-          // 将所有考试按教室分组
-          const classroomMap = new Map<string, any>();
-
-          exams.forEach((exam: any) => {
-            exam.classrooms?.forEach((cr: any) => {
-              const key = cr.classroom_name;
-              if (!classroomMap.has(key)) {
-                // 筛选该教室的固定监考老师：role=fixed 且 classroom_name 匹配
-                const fixedTeachers = (exam.teachers || [])
-                  .filter((t: any) => t.role === 'fixed' && t.classroom_name === cr.classroom_name)
-                  .map((t: any) => t.teacher_name);
-
-                classroomMap.set(key, {
-                  ...exam,
-                  courseName: exam.course_name,
-                  classroomName: cr.classroom_name,
-                  capacity: cr.capacity,
-                  totalStudents: cr.total_students,
-                  classNames: cr.classes?.map((c: any) => c.class_name) || [],
-                  teacherNames: fixedTeachers,
-                });
-              }
-            });
-          });
-
-          const slotKey = `${dateKey}-${slot}`;
-          const slotExams = Array.from(classroomMap.values()).sort((a, b) =>
-            a.classroomName.localeCompare(b.classroomName, 'zh-CN')
-          );
-
-          // 从考试记录中提取 day_name 和 date_label
-          const dayName = (exams as any)[0]?.day_name || '';
-          const dateLabel = (exams as any)[0]?.date_label;
-
-          slots.push({
-            key: slotKey,
-            dayName: `${dateLabel || dateKey} ${dayName}`.trim(),
-            slotCode: slot,
-            timeRange: slot,
-            dateLabel,
-            exams: slotExams,
-          });
-        }
+    return Object.keys(matrixData.matrix).sort().flatMap(dateKey => {
+      const day = matrixData.matrix[dateKey];
+      return Object.keys(day).sort().flatMap(slotCode => {
+        const exams = day[slotCode];
+        if (!exams.length) return [];
+        const first = exams[0];
+        // 同一考场若有多场记录，保留全部，方便检查草稿冲突。
+        const rooms = exams.flatMap(exam => exam.classrooms.map(room => ({
+          courseName: exam.course_name,
+          examLabel: exam.exam_label,
+          classroomName: room.classroom_name,
+          capacity: room.capacity,
+          totalStudents: room.total_students,
+          classNames: room.classes.map(c => c.class_name),
+          teacherNames: exam.teachers
+            .filter(t => t.role === 'fixed' && t.classroom_name === room.classroom_name)
+            .map(t => t.teacher_name),
+        })));
+        return [{
+          key: `${dateKey}-${slotCode}`,
+          dayName: `${first.date_label || dateKey} ${first.day_name}`.trim(),
+          slotCode,
+          timeRange: first.time_range,
+          examCount: exams.length,
+          exams: rooms.sort((a, b) => a.classroomName.localeCompare(b.classroomName, 'zh-CN')),
+        }];
       });
     });
-
-    return slots;
   }, [matrixData]);
 
   const toggleSlot = (key: string) => {
@@ -815,6 +766,8 @@ function ScheduleDetailModal({ open, onClose, result }: {
               <Loader2 size={24} className="animate-spin mr-2" />
               加载中...
             </div>
+          ) : isError ? (
+            <div role="alert" className="p-4 text-red-600">草稿明细读取失败，请稍后重试。</div>
           ) : slotsData.length === 0 ? (
             <div className="text-center py-12 text-[#8C959F]">暂无排考数据</div>
           ) : (
@@ -833,10 +786,10 @@ function ScheduleDetailModal({ open, onClose, result }: {
                     >
                       <div className="flex items-center gap-3">
                         <span className="px-3 py-1 bg-[#D4A373]/10 text-[#D4A373] rounded-lg text-sm font-medium">
-                          {slot.dateLabel ? `${slot.dateLabel} ` : ''}{slot.dayName} {slot.slotCode}
+                          {slot.dayName} {slot.slotCode} {slot.timeRange}
                         </span>
                         <span className="text-sm text-[#8C959F] dark:text-[#8B949E]">
-                          {slot.exams.length} 场考试
+                          {slot.examCount} 场考试
                         </span>
                       </div>
                       <ChevronRight

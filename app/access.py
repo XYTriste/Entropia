@@ -12,13 +12,14 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import Role, get_settings
 from app.database import get_db
-from app.models import AuditLog
+from app.models import AuditLog, ExamPeriod
 from app.models.base import CN_TZ
 from app.services.data_guard import has_active_schedule, lock_schedule_inputs
 
@@ -128,6 +129,12 @@ class BusinessRouter(APIRouter):
         @wraps(endpoint)
         async def audited(**params: Any) -> Any:
             db = params["db"]
+            importing = path.startswith("/api/import-export/import")
+            if importing:
+                # 预检、整批退回不属于已完成的写入，不占用审计编号。
+                result = await endpoint(**params)
+                if not result["data"]["committed"]:
+                    return result
             # 只取已通过参数验证的数字标识，避免记录个人数据或凭据。
             target = next(
                 (
@@ -137,6 +144,16 @@ class BusinessRouter(APIRouter):
                 ),
                 0,
             )
+            if exporting and not target:
+                # 导出依赖已持有共享锁，未指定版本也能追溯下载当时的生效版本。
+                target = (
+                    await db.scalar(
+                        select(ExamPeriod.active_version_id).where(
+                            ExamPeriod.active_version_id.is_not(None)
+                        )
+                    )
+                    or 0
+                )
             db.add(
                 AuditLog(
                     action="export_data" if exporting else "api_write",
@@ -147,7 +164,7 @@ class BusinessRouter(APIRouter):
                     created_at=datetime.now(CN_TZ),
                 )
             )
-            return await endpoint(**params)
+            return result if importing else await endpoint(**params)
 
         # 保留原始端点参数及已解析的类型，供依赖注入和 OpenAPI 使用。
         audited.__signature__ = signature
@@ -160,9 +177,6 @@ async def require_managed_schedule(request: Request, db: AsyncSession = Depends(
     if request.method not in ("GET", "HEAD") and path.startswith(
         ("/api/adjustments/", "/api/transfer/")
     ):
-        from sqlalchemy import select
-        from app.models.exam_period import ExamPeriod
-
         if not await db.scalar(
             select(ExamPeriod.active_version_id).where(ExamPeriod.active_version_id.is_not(None))
         ):
@@ -197,7 +211,8 @@ async def protect_current_schedule(request: Request, db: AsyncSession = Depends(
             "/api/import-export/import",
         )
     ):
-        await lock_schedule_inputs(db, exclusive=request.path_params.get("entity") == "time-slots")
+        # 导入重新检查跨表引用与重名后再成批写入，期间不能并发改动基础资料。
+        await lock_schedule_inputs(db, exclusive=path.startswith("/api/import-export/import"))
         if await has_active_schedule(db):
             raise HTTPException(409, "已有考表、巡考或已发布版本，暂不允许修改基础资料或导入。")
 

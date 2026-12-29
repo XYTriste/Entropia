@@ -2,8 +2,7 @@
  * AI 助手 API
  */
 
-import apiClient, { API_BASE_URL } from './client';
-import type { ApiResponse } from './types';
+import { API_BASE_URL } from './client';
 import type { ChatMessage } from '@/types';
 
 // 消息请求类型
@@ -52,11 +51,11 @@ export function chat(
         throw new Error(`HTTP error! status: ${response.status}`);
       }
 
-      const reader = response.body?.getReader();
-      if (!reader) {
+      if (!response.body) {
         throw new Error('Response body is not readable');
       }
 
+      const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
 
@@ -118,29 +117,4 @@ export function chat(
     aborted = true;
     controller.abort();
   };
-}
-
-/**
- * 获取对话历史
- */
-export async function getChatHistory(params?: {
-  page?: number;
-  page_size?: number;
-}): Promise<{
-  items: ChatMessage[];
-  total: number;
-}> {
-  const { data } = await apiClient.get<ApiResponse<{
-    items: ChatMessage[];
-    total: number;
-  }>>('/history', { params });
-  return data.data;
-}
-
-/**
- * 清空对话历史
- */
-export async function clearChatHistory(): Promise<{ success: boolean }> {
-  const { data } = await apiClient.delete<ApiResponse<{ success: boolean }>>('/history');
-  return data.data;
 }

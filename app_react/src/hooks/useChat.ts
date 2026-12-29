@@ -6,7 +6,6 @@
  *   sendMessage({ message: '帮我分析一下排考结果' })
  */
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import * as api from '@/api/chat'
 import type { ChatMessage } from '@/types'
 
@@ -45,10 +44,10 @@ export function useChat(): UseChatReturn {
 
     // 添加一个"等待中"的助手消息占位
     const assistantMsg: ChatMessage = {
-      id: Date.now(),
+      id: String(Date.now()),
       role: 'assistant',
       content: '',
-      timestamp: new Date().toISOString(),
+      timestamp: new Date(),
     }
     setMessages(prev => [...prev, assistantMsg])
 
@@ -60,7 +59,7 @@ export function useChat(): UseChatReturn {
           const next = [...prev]
           const last = next[next.length - 1]
           if (last && last.role === 'assistant') {
-            last.content += (partial as any).content ?? ''
+            next[next.length - 1] = { ...last, content: last.content + (partial.content ?? '') }
           }
           return next
         })
@@ -85,24 +84,4 @@ export function useChat(): UseChatReturn {
   }, [])
 
   return { messages, isStreaming, error, sendMessage, clearMessages }
-}
-
-// ── 查询：对话历史 ────────────────────────────────────
-export function useChatHistory(params?: { page?: number; page_size?: number }) {
-  return useQuery({
-    queryKey: ['chat', 'history', params],
-    queryFn: () => api.getChatHistory(params),
-    select: (res) => res.items,
-  })
-}
-
-// ── 变更：清空对话历史 ────────────────────────────────
-export function useClearChatHistory() {
-  const qc = useQueryClient()
-  return useMutation({
-    mutationFn: api.clearChatHistory,
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['chat', 'history'] })
-    },
-  })
 }

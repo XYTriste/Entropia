@@ -6,19 +6,10 @@ import apiClient from './client';
 import type { ApiResponse, PaginatedResponse, SearchParams } from './types';
 import type { Course } from '@/types';
 
-// 请求/响应类型
-export interface CourseCreate {
-  name: string;
-  code: string;
-  type: '公共课' | '专业课';
-  department?: string;
-  student_count?: number;
-  has_ab_split?: boolean;
-  dept_assigned_date?: string;
-  dept_assigned_time_slot_id?: number;
-}
+import type { Schema } from './contract';
 
-export interface CourseUpdate extends Partial<CourseCreate> {}
+export type CourseCreate = Schema['CourseCreate'];
+export type CourseUpdate = Schema['CourseUpdate'];
 
 /**
  * 获取课程列表
@@ -32,7 +23,7 @@ export async function getCourses(params?: SearchParams & { type?: '公共课' | 
     if (params?.page_size) queryParams.limit = params.page_size;
   }
   if (params?.search) queryParams.search = params.search;
-  if (params?.type) queryParams.course_type = params.type;
+  if (params?.type) queryParams.course_type = params.type === '公共课' ? 'public' : 'major';
 
   const { data } = await apiClient.get<{
     code: number;
@@ -53,8 +44,8 @@ export async function getCourses(params?: SearchParams & { type?: '公共课' | 
 /**
  * 获取单个课程（含关联班级）
  */
-export async function getCourse(id: number): Promise<Course & { classes: Array<{ id: number; name: string }> }> {
-  const { data } = await apiClient.get<ApiResponse<Course & { classes: Array<{ id: number; name: string }> }>>(`/courses/${id}`);
+export async function getCourse(id: number): Promise<Course> {
+  const { data } = await apiClient.get<ApiResponse<Course>>(`/courses/${id}`);
   return data.data;
 }
 
@@ -79,18 +70,4 @@ export async function updateCourse(id: number, payload: CourseUpdate): Promise<C
  */
 export async function deleteCourse(id: number): Promise<void> {
   await apiClient.delete(`/courses/${id}`);
-}
-
-/**
- * 导入课程
- */
-export async function importCourses(file: File): Promise<{ imported: number; errors: string[] }> {
-  const formData = new FormData();
-  formData.append('file', file);
-  const { data } = await apiClient.post<ApiResponse<{ imported: number; errors: string[] }>>(
-    '/courses/import',
-    formData,
-    { headers: { 'Content-Type': 'multipart/form-data' } }
-  );
-  return data.data;
 }

@@ -2,7 +2,7 @@
 
 **开发入口**　[本机开发与测试](docs/操作手册.md) · [数据库升级](docs/migrations.md) · [部署与日常操作](OPERATIONS.md) · [第一阶段验收记录](docs/phase1-baseline.md)
 
-**第四阶段已接入[批次、发布与回滚](docs/versioning.md)。** 先[配置账号](docs/access-control.md)。管理员可以发布经复核的新版本并进行调整。旧考表保持只读。已有数据请先备份，在隔离恢复副本上[验证迁移](docs/migrations.md)。
+先[配置账号](docs/access-control.md)，再[预检并导入资料](docs/data-io.md)。管理员可[复核、发布与回滚](docs/versioning.md)。旧考表保持只读。已有数据请先备份，在隔离恢复副本上[验证迁移](docs/migrations.md)。
 
 ## 系统简介
 
@@ -17,7 +17,7 @@
   - Google OR-Tools 约束规划求解器
   - PostgreSQL 关系型数据库
   - FastAPI 高性能异步框架
-  - 轻量级前端（纯HTML/JS，无需构建）
+  - React 前端和保留的原生 JS 页面
 
 ## 功能特性
 
@@ -44,8 +44,8 @@
 管理员切换版本必须提供当前修订号和操作理由。微调和调剂须通过整表校验，撤销会生成新版本。已发布或归档版本不可删除。
 
 ### 7. 数据导入导出
-- **导入**：支持Excel/CSV格式批量导入教师、教室、课程、班级、学生数据
-- **导出**：支持Excel/JSON/SQL多种格式导出排考结果
+- Excel 与 CSV 共用预检和整批提交逻辑。表内错误可定位到工作表、行和列。
+- 现行考表、草稿、已发布和归档版本可导出 Excel、教师统计、JSON 或 SQL。
 
 ### 8. 审计日志
 记录写入和导出请求的个人账号，服务日志可核对访问结果。
@@ -127,7 +127,7 @@ test -f .env || cp .env.example .env
 
 ```bash
 docker compose config --quiet
-docker compose build api
+docker compose build api nginx
 docker compose up -d db
 docker compose run --rm api python scripts/init_db.py --check
 ```
@@ -153,9 +153,8 @@ docker compose exec api python scripts/generate_test_data.py
 
 ### 6. 访问系统
 
-打开浏览器访问：http://localhost
-
-- 系统首页：http://localhost
+- [React 首页](http://localhost/)
+- [旧版静态页面](http://localhost/static/index.html)
 - API文档：http://localhost/docs
 - ReDoc文档：http://localhost/redoc
 
@@ -229,7 +228,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
 ```
 
-服务启动后，访问 http://localhost:8000 即可。
+服务启动后，可访问[旧版静态页面](http://localhost:8000/static/index.html)。React 本机启动方式见[操作手册](docs/操作手册.md)。
 
 ## 项目目录结构
 
@@ -345,18 +344,19 @@ exam-scheduler/
 | 端点 | 方法 | 说明 |
 |------|------|------|
 | `/api/health` | GET | 健康检查 |
-| `/api/majors` | CRUD | 专业管理 |
-| `/api/class-groups` | CRUD | 班级管理 |
-| `/api/teachers` | CRUD | 教师管理 |
-| `/api/students` | CRUD | 学生管理 |
-| `/api/classrooms` | CRUD | 教室管理 |
-| `/api/courses` | CRUD | 课程管理 |
-| `/api/time-slots` | CRUD | 时段管理 |
+| `/api/majors/` | CRUD | 专业管理 |
+| `/api/classes/` | CRUD | 班级管理 |
+| `/api/teachers/` | CRUD | 教师管理 |
+| `/api/students/` | CRUD | 学生管理 |
+| `/api/classrooms/` | CRUD | 教室管理 |
+| `/api/courses/` | CRUD | 课程管理 |
+| `/api/time-slots/` | CRUD | 时段管理 |
 | `/api/scheduler/run` | POST | 执行自动排考 |
-| `/api/scheduler/status` | GET | 查询排考状态 |
-| `/api/exams` | CRUD | 考试安排管理 |
-| `/api/exams/export` | GET | 导出排考结果 |
-| `/api/audit-logs` | GET | 审计日志查询 |
+| `/api/scheduler/status/{job_id}` | GET | 查询排考状态 |
+| `/api/exams/` | GET | 按版本查看考试明细 |
+| `/api/import-export/import-excel-all` | POST | 七表预检与导入 |
+| `/api/import-export/export/{format}` | GET | 按版本导出排考结果 |
+| `/api/audit-logs/` | GET | 审计日志查询 |
 
 ## 测试
 
@@ -370,7 +370,7 @@ python -m pytest -q
 python -m pytest -q tests/test_scheduler_constraints.py tests/test_result_validation.py tests/test_staffing.py
 ```
 
-最后一条单独验收排考生成和独立校验。全量套件中，标记为 `XFAIL` 的用例仍会执行，仅接受指定的失败。修复后意外通过也会使检查失败，此时应核实修复并移除对应标记。请分别观察排考约束、手动调整、版本恢复、导入和导出用例。
+最后一条单独验收排考生成和独立校验。另有[双前端浏览器测试](docs/操作手册.md)，需提供独立的 React 构建和 Chromium 浏览器。
 
 如需通过 Docker 测试，运行 `make test` 或执行下列等价命令。测试镜像与 API 运行镜像分离，运行时不挂载配置也不联网。
 
@@ -379,75 +379,20 @@ docker build --target test -t entropia-tests:local .
 docker run --rm --network none entropia-tests:local
 ```
 
-前端在 `app_react` 目录运行 `npm ci --ignore-scripts` 和 `npm run build`。独立运行 `npm run typecheck` 可检查已知的类型问题。构建通过不代表类型检查通过。
+前端在 `app_react` 目录运行 `npm ci --ignore-scripts`，依次执行 `npm run api:check`、`npm run typecheck`、`node --test src/*.test.mjs` 和 `npm run build`。修改接口后按[前端说明](app_react/README.md)更新生成类型。
 
-[持续集成](.github/workflows/ci.yml)在 Python 3.11 和 3.12 上跑全量套件与 PostgreSQL 15 迁移测试，并使用 Node.js 24 构建 React 前端。升级依赖时编辑 `requirements.in` 和 `requirements-dev.in`，按下面的顺序重新生成两个锁文件并复测。
+[持续集成](.github/workflows/ci.yml)在 Python 3.11 和 3.12 上跑全量套件与 PostgreSQL 15 迁移测试，并使用 Node.js 24 检查和构建 React 前端，验收双前端业务流程与 Nginx 路由。升级依赖时编辑 `requirements.in` 和 `requirements-dev.in`，按下面的顺序重新生成两个锁文件并复测。
 
 ```bash
 uv pip compile --universal --python-version 3.11 --no-annotate --no-emit-index-url requirements.in -o requirements.txt
 uv pip compile --universal --python-version 3.11 --no-annotate --no-emit-index-url requirements-dev.in -c requirements.txt -o requirements-dev.txt
 ```
 
-## 数据导入格式
+## 数据导入与导出
 
-### CSV模板说明
+在“导入导出”页下载 Excel 模板，替换示例行后预检。全量导入要求七张业务表都有数据，只补一类资料时使用单表。确认提交时再次校验，任一表有错误则整批不写入。接口调用记得先加 `?dry_run=true`。
 
-系统支持CSV格式批量导入基础数据。以下是各表的字段说明：
-
-#### 教师表（teachers.csv）
-
-| 字段 | 说明 | 类型 | 必填 | 示例 |
-|------|------|------|------|------|
-| name | 姓名 | 字符串 | 是 | 张三 |
-| teacher_type | 教师类型 | 枚举 | 是 | full_time/part_time |
-| max_slots | 最大监考场次 | 整数 | 是 | 6 |
-| phone | 联系电话 | 字符串 | 否 | 13800138000 |
-
-#### 教室表（classrooms.csv）
-
-| 字段 | 说明 | 类型 | 必填 | 示例 |
-|------|------|------|------|------|
-| name | 教室名称 | 字符串 | 是 | A101 |
-| capacity | 容量 | 整数 | 是 | 50 |
-| room_type | 类型 | 枚举 | 是 | regular/tiered |
-| building | 所属教学楼 | 字符串 | 否 | A教学楼 |
-| floor | 楼层 | 整数 | 否 | 1 |
-
-#### 课程表（courses.csv）
-
-| 字段 | 说明 | 类型 | 必填 | 示例 |
-|------|------|------|------|------|
-| name | 课程名称 | 字符串 | 是 | 数据结构 |
-| code | 课程代码 | 字符串 | 是 | CS201 |
-| course_type | 课程类型 | 枚举 | 是 | public/major |
-| credits | 学分 | 整数 | 是 | 3 |
-| has_ab_paper | 是否有AB卷 | 布尔 | 否 | true |
-
-#### 班级表（class_groups.csv）
-
-| 字段 | 说明 | 类型 | 必填 | 示例 |
-|------|------|------|------|------|
-| name | 班级名称 | 字符串 | 是 | 计算机科学大一1班 |
-| code | 班级代码 | 字符串 | 是 | CLS0001 |
-| major_id | 所属专业ID | 整数 | 是 | 1 |
-| grade_year | 年级 | 整数 | 是 | 1 |
-| student_count | 学生人数 | 整数 | 是 | 30 |
-
-#### 学生表（students.csv）
-
-| 字段 | 说明 | 类型 | 必填 | 示例 |
-|------|------|------|------|------|
-| name | 姓名 | 字符串 | 是 | 学生001 |
-| student_code | 学号 | 字符串 | 是 | STU000001 |
-| class_id | 所属班级ID | 整数 | 是 | 1 |
-
-### Excel导入
-
-系统同时支持Excel(.xlsx)格式导入，要求：
-- 每个Sheet对应一个数据表
-- 第一行为表头（字段名）
-- 数据从第二行开始
-- 支持多个Sheet同时导入
+导出时核对所选版本和状态。两周相同节次按实际日期分别统计。参见[填写要求、报错定位、按版本导出与命令行示例](docs/data-io.md)。
 
 ## 排考流程
 

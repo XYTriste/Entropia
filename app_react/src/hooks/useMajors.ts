@@ -3,7 +3,8 @@
  */
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import * as api from '@/api/majors'
-import type { MajorCreate, MajorUpdate, SearchParams } from '@/api/majors'
+import type { MajorCreate, MajorUpdate } from '@/api/majors'
+import type { SearchParams } from '@/api/types'
 
 const keys = {
   all: ['majors'] as const,

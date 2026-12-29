@@ -8,7 +8,8 @@
  */
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import * as api from '@/api/teachers'
-import type { TeacherFormData, TeacherUpdate, SearchParams } from '@/api/teachers'
+import type { TeacherFormData, TeacherUpdate } from '@/api/teachers'
+import type { SearchParams } from '@/api/types'
 
 // ── Query Key 工厂 ───────────────────────────────────────────────
 // 所有涉及教师列表的 query 都用 ['teachers', params] 作为 key
@@ -70,17 +71,6 @@ export function useDeleteTeacher() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: api.deleteTeacher,
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: teacherKeys.all })
-    },
-  })
-}
-
-// ── 变更：批量导入教师 ──────────────────────────────────────────
-export function useImportTeachers() {
-  const qc = useQueryClient()
-  return useMutation({
-    mutationFn: api.importTeachers,
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: teacherKeys.all })
     },

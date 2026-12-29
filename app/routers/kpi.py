@@ -7,8 +7,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.models import Classroom, Exam, ExamClassroom, Teacher, TimeSlot
 from app.models.exam import ExamStatus
-from app.routers.exams import ResultSource, distinct_duties, read_exams, result_source
+from app.schemas.responses import Result, ScheduleKPI
 from app.services.data_guard import lock_schedule_inputs
+from app.services.result_data import ResultSource, distinct_duties, read_exams, result_source
 from app.services.versioning import version_state
 
 router = APIRouter(tags=["KPI 数据"])
@@ -85,7 +86,7 @@ async def _history(db: AsyncSession, source: ResultSource):
     return len(scheduled), pending, rooms, room_count, assigned, capacity
 
 
-@router.get("/")
+@router.get("/", response_model=Result[ScheduleKPI])
 async def get_kpi_data(
     db: AsyncSession = Depends(get_db),
     source: ResultSource = Depends(result_source),

@@ -25,7 +25,9 @@ from app.models import (
     TimeSlot,
 )
 from app.models.teacher import TeacherType
+from app.services.current_schedule import check_current
 from scripts.init_db import initialize
+from tests.io_sample import sample_workbook
 
 TEST_URL = os.getenv("SCHEDULER_TEST_POSTGRES_URL")
 pytestmark = pytest.mark.skipif(not TEST_URL, reason="需要独立 PostgreSQL 测试库")
@@ -151,3 +153,53 @@ async def test_concurrent_calendars_and_drafts(pg_sessions, access_codes):
             assert await db.scalar(sa.select(ExamPeriod.revision)) == 3
             assert (await db.get(ScheduleVersion, third)).status.value == "archived"
             assert await db.scalar(sa.select(sa.func.sum(Teacher.current_slots))) == 4
+
+
+async def test_io_concurrency_and_sql_roundtrip(pg_sessions, access_codes):
+    """真实并发导入、跨会话导出，核对生成的 SQL 可在同结构空考表复原一次。"""
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", auth=access_codes["admin"]
+    ) as client:
+        url = "/api/import-export/import-excel-all"
+        files = {"file": ("demo.xlsx", sample_workbook())}
+        preview = await client.post(url, files=files, params={"dry_run": True})
+        assert preview.json()["data"]["valid_count"] == 12
+        responses = await asyncio.gather(
+            client.post(url, files=files), client.post(url, files=files)
+        )
+        assert all(r.status_code == 200 for r in responses)
+        assert sorted(r.json()["data"]["success_count"] for r in responses) == [0, 12]
+        async with pg_sessions() as db:
+            for model, count in ((AuditLog, 1), (Major, 1), (Teacher, 6), (CourseClass, 1)):
+                assert await db.scalar(sa.select(sa.func.count()).select_from(model)) == count
+        week = {"start_date": "2026-06-01", "weeks": 2}
+        response = await client.post("/api/time-slots/generate", json=week)
+        assert response.status_code == 200, response.text
+        job = (await client.post("/api/scheduler/run", json={})).json()["data"]
+        assert job["status"] == "completed", job
+        vid = job["result"]["version_id"]
+        detail = (await client.get(f"/api/scheduler/versions/{vid}")).json()["data"]
+        result = await client.get("/api/import-export/export/sql", params={"version_id": vid})
+        assert result.status_code == 200, result.text[:200]
+        # 只删除本次测试新建的草稿，基础资料与时段原样保留。
+        assert (await client.delete(f"/api/scheduler/versions/{vid}")).status_code == 200
+
+    async with pg_sessions() as db:
+        schema = await db.scalar(sa.text("SELECT current_schema()"))
+        assert schema.startswith("test_guards_")
+    # 使用独立连接执行完整 PostgreSQL 文件（脚本自带 BEGIN / COMMIT）。
+    engine = sa.create_engine(TEST_URL, poolclass=sa.pool.NullPool, isolation_level="AUTOCOMMIT")
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql(f'SET search_path TO "{schema}"')
+            assert conn.scalar(sa.text("SELECT current_schema()")) == schema
+            conn.exec_driver_sql(result.text)
+            with pytest.raises(sa.exc.IntegrityError, match="target_must_be_empty"):
+                conn.exec_driver_sql(result.text)
+            conn.exec_driver_sql("ROLLBACK")
+        async with pg_sessions() as db:
+            await check_current(db, detail["snapshot"])
+            assert not await db.scalar(sa.select(ScheduleVersion.id))
+            assert not await db.scalar(sa.select(ExamPeriod.active_version_id))
+    finally:
+        engine.dispose()

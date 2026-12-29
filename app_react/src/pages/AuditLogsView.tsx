@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState } from 'react';
 import {
   ChevronDown,
   ChevronLeft,
@@ -9,7 +9,7 @@ import {
   Tag,
   ArrowRight,
 } from 'lucide-react';
-import { auditLogs } from '@/data/mock';
+import { useAuditLogs } from '@/hooks/useAuditLogs';
 
 const ITEMS_PER_PAGE = 15;
 
@@ -17,8 +17,20 @@ const operationTypeLabels: Record<string, { label: string; color: string }> = {
   CREATE: { label: '创建', color: '#6B9B8A' },
   UPDATE: { label: '更新', color: '#D4A373' },
   DELETE: { label: '删除', color: '#C27A63' },
-  TRANSFER: { label: '调剂', color: '#6395C3' },
-  SCHEDULE: { label: '排考', color: '#9C81AF' },
+  api_write: { label: '接口写入', color: '#6395C3' },
+  publish: { label: '发布考表', color: '#6B9B8A' },
+  rollback: { label: '回滚考表', color: '#C27A63' },
+  undo: { label: '撤销调整', color: '#D4A373' },
+  'adjust:move_exam_time': { label: '更改时段', color: '#D4A373' },
+  'adjust:change_classroom': { label: '更换考场', color: '#D4A373' },
+  'adjust:change_teacher': { label: '更换监考', color: '#6395C3' },
+  'adjust:teacher_transfer': { label: '转交监考', color: '#6395C3' },
+  'adjust:teacher_swap': { label: '交换监考', color: '#6395C3' },
+  'adjust:teacher_batch_transfer': { label: '批量转交', color: '#6395C3' },
+  'adjust:redo_patrol': { label: '重排巡考', color: '#6395C3' },
+  'adjust:lock': { label: '锁定或解锁', color: '#9C81AF' },
+  import_data: { label: '导入', color: '#D4A373' },
+  export_data: { label: '导出', color: '#6395C3' },
 };
 
 export default function AuditLogsView() {
@@ -28,24 +40,16 @@ export default function AuditLogsView() {
   const [searchQuery, setSearchQuery] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
 
-  const filtered = useMemo(() => {
-    return auditLogs.filter((log) => {
-      const matchesType = !operationType || log.operationType === operationType;
-      const matchesDateFrom = !dateFrom || log.time >= dateFrom;
-      const matchesDateTo = !dateTo || log.time <= `${dateTo} 23:59:59`;
-      const matchesSearch =
-        !searchQuery ||
-        log.operator.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        log.entityName.toLowerCase().includes(searchQuery.toLowerCase());
-      return matchesType && matchesDateFrom && matchesDateTo && matchesSearch;
-    });
-  }, [operationType, dateFrom, dateTo, searchQuery]);
-
-  const totalPages = Math.ceil(filtered.length / ITEMS_PER_PAGE);
-  const paginated = useMemo(() => {
-    const start = (currentPage - 1) * ITEMS_PER_PAGE;
-    return filtered.slice(start, start + ITEMS_PER_PAGE);
-  }, [filtered, currentPage]);
+  const { data, isLoading, error } = useAuditLogs({
+    action: operationType || undefined,
+    date_from: dateFrom || undefined,
+    date_to: dateTo || undefined,
+    operator: searchQuery.trim() || undefined,
+    skip: (currentPage - 1) * ITEMS_PER_PAGE,
+    limit: ITEMS_PER_PAGE,
+  });
+  const total = data?.total ?? 0;
+  const totalPages = Math.ceil(total / ITEMS_PER_PAGE);
 
   const handleReset = () => {
     setOperationType('');
@@ -99,7 +103,7 @@ export default function AuditLogsView() {
             type="text"
             value={searchQuery}
             onChange={(e) => { setSearchQuery(e.target.value); setCurrentPage(1); }}
-            placeholder="搜索..."
+            placeholder="操作人账号（完整输入）"
             className="form-input-glass rounded-xl flex-1 min-w-[120px] md:w-[200px] text-sm"
           />
 
@@ -129,15 +133,18 @@ export default function AuditLogsView() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#F3F4F6]">
-                {paginated.map((log) => {
-                  const opType = operationTypeLabels[log.operationType] || { label: log.operationType, color: '#8C959F' };
+                {!data?.items.length && <tr><td className="py-6 text-center" colSpan={8}>
+                  {isLoading ? '正在读取操作记录…' : error ? '无法读取审计日志，请重试。' : '没有匹配的操作记录。'}
+                </td></tr>}
+                {data?.items.map((log) => {
+                  const opType = operationTypeLabels[log.action] || { label: log.operation_type_display || log.action, color: '#8C959F' };
                   return (
                     <tr key={log.id} className="data-table-row">
                       <td className="px-4 py-3.5 text-[#8C959F] dark:text-[#8B949E] font-mono text-xs">#{log.id}</td>
                       <td className="px-3 py-3.5 text-[#8C959F] dark:text-[#8B949E] text-xs whitespace-nowrap">
                         <div className="flex items-center gap-1">
                           <Clock size={10} />
-                          {log.time}
+                          {log.created_at?.replace('T', ' ').slice(0, 19) || '—'}
                         </div>
                       </td>
                       <td className="px-3 py-3.5 text-[#1F2328] dark:text-[#E6EDF3]">
@@ -160,19 +167,19 @@ export default function AuditLogsView() {
                       <td className="px-3 py-3.5">
                         <div className="flex items-center gap-1.5">
                           <Tag size={12} className="text-[#8C959F] dark:text-[#8B949E]" />
-                          <span className="text-[#1F2328] dark:text-[#E6EDF3]">{log.entityName}</span>
+                          <span className="text-[#1F2328] dark:text-[#E6EDF3]">{log.entity_name}</span>
                         </div>
                       </td>
                       <td className="px-3 py-3.5">
                         <span className="text-xs text-[#8C959F] dark:text-[#8B949E] max-w-[120px] truncate block font-mono">
-                          {log.beforeValue.length > 30 ? log.beforeValue.slice(0, 30) + '...' : log.beforeValue}
+                          {log.old_value || '—'}
                         </span>
                       </td>
                       <td className="px-3 py-3.5">
                         <div className="flex items-center gap-1">
                           <ArrowRight size={10} className="text-[#D4A373]" />
                           <span className="text-xs text-[#1F2328] dark:text-[#E6EDF3] max-w-[120px] truncate block font-mono">
-                            {log.afterValue.length > 30 ? log.afterValue.slice(0, 30) + '...' : log.afterValue}
+                            {log.new_value || '—'}
                           </span>
                         </div>
                       </td>
@@ -189,7 +196,7 @@ export default function AuditLogsView() {
             <div className="px-6 py-4 border-t border-[#F3F4F6] dark:border-[#30363D] flex items-center justify-between">
               <span className="text-xs text-[#8C959F] dark:text-[#8B949E]">
                 显示 {(currentPage - 1) * ITEMS_PER_PAGE + 1} -{' '}
-                {Math.min(currentPage * ITEMS_PER_PAGE, filtered.length)} / {filtered.length}
+                {Math.min(currentPage * ITEMS_PER_PAGE, total)} / {total}
               </span>
               <div className="flex items-center gap-1">
                 <button
@@ -199,7 +206,7 @@ export default function AuditLogsView() {
                 >
                   <ChevronLeft size={16} />
                 </button>
-                {Array.from({ length: Math.min(totalPages, 5) }, (_, i) => i + 1).map((page) => (
+                {Array.from({ length: Math.min(totalPages, 5) }, (_, i) => i + Math.max(1, Math.min(currentPage - 2, totalPages - 4))).map((page) => (
                   <button
                     key={page}
                     onClick={() => setCurrentPage(page)}

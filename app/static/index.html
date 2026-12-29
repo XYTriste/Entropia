@@ -10,7 +10,7 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <!-- Tailwind Config -->
     <script>
-        tailwind.config = {
+        if (window.tailwind) tailwind.config = {
             theme: {
                 extend: {
                     colors: {
@@ -59,6 +59,9 @@
         .modal-content { background: white; border-radius: 12px; max-height: 85vh; overflow-y: auto; min-width: 480px; max-width: 900px; box-shadow: 0 20px 60px rgba(0,0,0,0.2); animation: modalSlide 0.3s ease; }
         @keyframes modalSlide { from { transform: scale(0.95); opacity: 0; } to { transform: scale(1); opacity: 1; } }
         /* Tab Navigation */
+        /* 校内网络无法加载 CDN 时，导航也要保持在内容上方。 */
+        .top-navbar > div, #mainNav { display: flex; align-items: center; }
+        .top-navbar > div { justify-content: space-between; padding-inline: 24px; }
         .nav-tab { cursor: pointer; padding: 10px 16px; font-size: 14px; font-weight: 500; color: #6B7280; border-radius: 6px; transition: all 0.2s; white-space: nowrap; }
         .nav-tab:hover { color: #3B82F6; background: #EFF6FF; }
         .nav-tab.active { color: #3B82F6; background: #DBEAFE; }
@@ -975,7 +978,7 @@
                     <div class="card-body">
                         <div class="mb-4">
                             <label class="form-label">1. 选择要导入的数据类型并下载模板：</label>
-                            <select class="form-select mb-3" id="importTypeSelect">
+                            <select class="form-select mb-3" id="importTypeSelect" onchange="App.handlers.resetReview()">
                                 <option value="teachers">教师数据</option>
                                 <option value="classrooms">教室数据</option>
                                 <option value="courses">课程数据</option>
@@ -1043,24 +1046,26 @@
                                 </button>
                             </div>
                             <button class="btn btn-primary w-full justify-center mt-3" id="btnConfirmImport" onclick="App.handlers.confirmImport()">
-                                <i class="fas fa-check"></i> 开始导入
+                                <i class="fas fa-check"></i> 预检文件
                             </button>
                         </div>
                         <!-- Import Result -->
-                        <div class="mt-4" id="importResultPanel" style="display: none;">
+                        <div class="mt-4" id="importResultPanel" aria-live="polite" style="display: none;">
                             <div class="p-3 rounded-lg mb-2" id="importSuccessAlert" style="display: none; background: #D1FAE5; color: #065F46;">
                                 <i class="fas fa-check-circle mr-1"></i> <span></span>
                             </div>
                             <div class="p-3 rounded-lg mb-2" id="importErrorAlert" style="display: none; background: #FEE2E2; color: #991B1B;">
                                 <i class="fas fa-exclamation-circle mr-1"></i> <span></span>
                             </div>
+                            <div class="text-sm space-y-1" id="importSheetSummary"></div>
+                            <button class="btn btn-success mt-3" id="btnCommitImport" style="display: none;" onclick="App.handlers.confirmImport(true)">确认整批导入</button>
                             <div class="card mt-2" id="importErrorTable" style="display: none;">
                                 <div class="card-header" style="padding: 10px 16px;">
                                     <h4 class="text-xs font-semibold text-gray-700">错误信息</h4>
                                 </div>
                                 <div class="card-body p-0" style="overflow-x: auto;">
                                     <table class="data-table">
-                                        <thead><tr><th>错误信息</th></tr></thead>
+                                        <thead><tr><th>工作表</th><th>行</th><th>列</th><th>错误信息</th></tr></thead>
                                         <tbody></tbody>
                                     </table>
                                 </div>
@@ -1085,54 +1090,28 @@
                         <h3 class="font-semibold text-gray-800"><i class="fas fa-file-export text-success mr-2"></i>数据导出</h3>
                     </div>
                     <div class="card-body">
-                        <div class="space-y-3">
-                            <div class="p-4 border border-gray-200 rounded-lg hover:border-primary hover:bg-blue-50 transition-all cursor-pointer" onclick="App.handlers.exportExcel()">
-                                <div class="flex items-center gap-3">
-                                    <div class="w-10 h-10 rounded-lg bg-green-100 flex items-center justify-center text-green-600">
-                                        <i class="fas fa-file-excel text-lg"></i>
-                                    </div>
-                                    <div class="flex-1">
-                                        <div class="font-medium text-gray-800 text-sm">Excel 导出</div>
-                                        <div class="text-xs text-gray-500 mt-0.5">导出排考结果为Excel文件，含多个工作表</div>
-                                    </div>
-                                    <i class="fas fa-download text-gray-400"></i>
-                                </div>
-                            </div>
-                            <div class="p-4 border border-gray-200 rounded-lg hover:border-primary hover:bg-blue-50 transition-all cursor-pointer" onclick="App.handlers.exportJSON()">
-                                <div class="flex items-center gap-3">
-                                    <div class="w-10 h-10 rounded-lg bg-blue-100 flex items-center justify-center text-blue-600">
-                                        <i class="fas fa-file-code text-lg"></i>
-                                    </div>
-                                    <div class="flex-1">
-                                        <div class="font-medium text-gray-800 text-sm">JSON 导出</div>
-                                        <div class="text-xs text-gray-500 mt-0.5">导出现行考表，分发前请核对内容</div>
-                                    </div>
-                                    <i class="fas fa-download text-gray-400"></i>
-                                </div>
-                            </div>
-                            <div class="p-4 border border-gray-200 rounded-lg hover:border-primary hover:bg-blue-50 transition-all cursor-pointer" onclick="App.handlers.exportSQL()">
-                                <div class="flex items-center gap-3">
-                                    <div class="w-10 h-10 rounded-lg bg-purple-100 flex items-center justify-center text-purple-600">
-                                        <i class="fas fa-database text-lg"></i>
-                                    </div>
-                                    <div class="flex-1">
-                                        <div class="font-medium text-gray-800 text-sm">SQL 导出</div>
-                                        <div class="text-xs text-gray-500 mt-0.5">仅导出部分业务记录，无法恢复完整数据库</div>
-                                    </div>
-                                    <i class="fas fa-download text-gray-400"></i>
-                                </div>
-                            </div>
+                        <label class="form-label" for="exportVersion">导出范围</label>
+                        <select class="form-select mb-2" id="exportVersion">
+                            <option value="">现行考表</option>
+                        </select>
+                        <p class="text-xs text-gray-600 mb-4" id="exportScope" aria-live="polite"></p>
+                        <div class="flex flex-wrap gap-2">
+                            <button class="btn btn-primary" onclick="App.handlers.exportSelected('excel')">Excel 报表</button>
+                            <button class="btn btn-secondary" onclick="App.handlers.exportSelected('teacher-stats')">教师场次统计</button>
+                            <button class="btn btn-secondary" onclick="App.handlers.exportSelected('json')">JSON 明细</button>
+                            <button class="btn btn-secondary" onclick="App.handlers.exportSelected('sql')">SQL 明细</button>
                         </div>
+                        <p class="text-xs text-gray-600 mt-3">SQL 仅供在基础资料匹配的空白副本中核对排考明细。恢复数据请使用数据库备份。</p>
                         <!-- Excel Sheets Info -->
                         <div class="mt-4 p-3 bg-gray-50 rounded-lg">
                             <div class="text-xs font-semibold text-gray-600 mb-2">Excel 导出包含以下工作表：</div>
                             <div class="flex flex-wrap gap-1">
                                 <span class="badge badge-info">排考总览</span>
                                 <span class="badge badge-info">教师安排</span>
-                                <span class="badge badge-info">教室安排</span>
+                                <span class="badge badge-info">考场签到表</span>
                                 <span class="badge badge-info">班级安排</span>
-                                <span class="badge badge-info">课程详情</span>
-                                <span class="badge badge-info">约束报告</span>
+                                <span class="badge badge-info">流动监考巡查表</span>
+                                <span class="badge badge-info">教师监考场次统计表</span>
                             </div>
                         </div>
                     </div>
@@ -1203,6 +1182,6 @@
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/styles/github.min.css">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
 
-    <script src="/static/js/app.js?v=70"></script>
+    <script src="/static/js/app.js?v=71"></script>
 </body>
 </html>

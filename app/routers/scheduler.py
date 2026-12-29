@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.models import ExamPeriod, ScheduleConfig, ScheduleVersion
 from app.models.schedule_version import ScheduleVersionStatus
+from app.schemas.responses import Result, ScheduleJob, VersionDetail, VersionList, VersionSwitch
 from app.services.data_guard import lock_schedule_inputs
 from app.services.exam_periods import resolve_period
 from app.services.schedule_inputs import read_inputs
@@ -104,7 +105,7 @@ async def _prepare(db, req, inputs, state):
     return kind, checked, retained, inherited
 
 
-@router.post("/run", response_model=dict)
+@router.post("/run", response_model=Result[ScheduleJob], response_model_exclude_unset=True)
 async def run_scheduler(req: ScheduleRunRequest, db: AsyncSession = Depends(get_db)) -> dict:
     """生成完整版本或局部预览。历史实表不参与自动覆盖。"""
     job_id = str(uuid.uuid4())
@@ -201,7 +202,9 @@ async def run_scheduler(req: ScheduleRunRequest, db: AsyncSession = Depends(get_
         return failed("生成排考草稿失败，请联系管理员查看日志")
 
 
-@router.get("/status/{job_id}", response_model=dict)
+@router.get(
+    "/status/{job_id}", response_model=Result[ScheduleJob], response_model_exclude_unset=True
+)
 async def get_scheduler_status(job_id: str, db: AsyncSession = Depends(get_db)):
     job = _scheduler_jobs.get(job_id)
     if not job:
@@ -233,21 +236,21 @@ async def _switch(db, version_id, req, rollback):
     return {"code": 0, "message": "版本已生效", "data": data}
 
 
-@router.post("/apply/{version_id}", response_model=dict)
+@router.post("/apply/{version_id}", response_model=Result[VersionSwitch])
 async def apply_schedule_version(
     version_id: int, req: SwitchRequest | None = None, db: AsyncSession = Depends(get_db)
 ):
     return await _switch(db, version_id, req, False)
 
 
-@router.post("/rollback/{version_id}", response_model=dict)
+@router.post("/rollback/{version_id}", response_model=Result[VersionSwitch])
 async def rollback_schedule_version(
     version_id: int, req: SwitchRequest | None = None, db: AsyncSession = Depends(get_db)
 ):
     return await _switch(db, version_id, req, True)
 
 
-@router.get("/versions", response_model=dict)
+@router.get("/versions", response_model=Result[VersionList])
 async def list_schedule_versions(db: AsyncSession = Depends(get_db), period_id: int | None = None):
     state = await version_state(db, verify_projection=True)
     query = select(ScheduleVersion).order_by(
@@ -274,7 +277,7 @@ async def list_schedule_versions(db: AsyncSession = Depends(get_db), period_id: 
     }
 
 
-@router.get("/versions/{version_id}", response_model=dict)
+@router.get("/versions/{version_id}", response_model=Result[VersionDetail])
 async def get_schedule_version(version_id: int, db: AsyncSession = Depends(get_db)):
     state = await version_state(db, verify_projection=True)
     v = await get_version(db, version_id)

@@ -21,18 +21,17 @@ import {
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import RollingNumber from '@/components/RollingNumber';
-import ExportModal, { type ExportFormat } from '@/components/ExportModal';
+import ExportModal from '@/components/ExportModal';
 import { useSearchParams } from 'react-router-dom';
 import VersionActions from '@/components/VersionActions';
 import { versionKind } from '@/api/versionPolicy';
 import { getDraftReview, getExamOverviewMatrix, getPatrolMatrix, getTeacherGanttData, getClassroomMatrix, getBatchClassSchedule, getCourseExams, getVersionIndex, getTeacherDayDistribution } from '@/api/results';
 import { validationLabel } from '@/api/validation';
-import { getCourses } from '@/api/courses';
+import { listedCourses, type OverviewMatrixResponse, type PatrolMatrixResponse } from '@/api/results';
 import { deleteScheduleVersion } from '@/api/scheduler';
 import { useAccess } from '@/components/SessionGate';
 import EngineNotes from '@/components/EngineNotes';
-import apiClient from '@/api/client';
-import { slotLabels } from '@/data/mock';
+import { requestError } from '@/api/client';
 import type { ResultPanelType } from '@/types';
 
 const navItems: { key: ResultPanelType; label: string; icon: typeof BarChart3 }[] = [
@@ -78,64 +77,6 @@ export default function ResultsView() {
   const [exportModalOpen, setExportModalOpen] = useState(false);
 
   const queryClient = useQueryClient();
-
-  // 导出处理函数
-  const handleExport = useCallback(async (format: ExportFormat, versionId: number | null) => {
-    if (!canExport) return;
-    try {
-      const params = versionId ? `?version_id=${versionId}` : '';
-      let url = '';
-      let filename = '';
-
-      switch (format) {
-        case 'excel':
-          url = `/import-export/export/excel${params}`;
-          filename = `排考结果${versionId ? `_v${versionId}` : ''}.xlsx`;
-          break;
-        case 'json':
-          url = `/import-export/export/json${params}`;
-          filename = `排考结果${versionId ? `_v${versionId}` : ''}.json`;
-          break;
-        case 'sql':
-          url = `/import-export/export/sql${params}`;
-          filename = `排考结果${versionId ? `_v${versionId}` : ''}.sql`;
-          break;
-      }
-
-      // 发起请求获取文件
-      const response = await apiClient.get(url, {
-        responseType: format === 'json' ? 'json' : 'blob',
-      });
-
-      if (format === 'json') {
-        // JSON 格式：下载为文件
-        const blob = new Blob([JSON.stringify(response.data, null, 2)], { type: 'application/json' });
-        downloadBlob(blob, filename);
-      } else {
-        // Excel/SQL：直接下载
-        const blob = new Blob([response.data], {
-          type: format === 'excel' ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' : 'text/plain',
-        });
-        downloadBlob(blob, filename);
-      }
-
-      toast.success(`导出成功：${filename}`);
-    } catch (error: any) {
-      toast.error(error?.response?.data?.detail || '导出失败');
-    }
-  }, [canExport]);
-
-  // 下载 Blob 文件
-  const downloadBlob = (blob: Blob, filename: string) => {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  };
 
   // 展开/折叠教室辅助函数
   const toggleClassroom = useCallback((roomName: string) => {
@@ -211,8 +152,8 @@ export default function ResultsView() {
       // 刷新版本列表
       refetchVersions();
     },
-    onError: (error: any) => {
-      toast.error(error?.response?.data?.detail || error?.message || '删除失败');
+    onError: error => {
+      toast.error(requestError(error, '删除失败'), { id: 'access-denied' });
       setDeleteModal(null);
       refetchVersions();
     },
@@ -246,7 +187,8 @@ export default function ResultsView() {
 
   const selected = versionsData?.find(v => v.id === activeVersionId);
   const currentVersionStatus = selected?.status ?? null;
-  const canExportVersion = !activeVersionId || (currentVersionStatus === 'published' && selected?.active === true);
+  const canExportVersion = !activeVersionId || (!versionsError && !!selected);
+  useEffect(() => { setExportModalOpen(false); }, [activeVersionId]);
 
   // 获取总览矩阵数据
   const { data: overviewData } = useQuery({
@@ -275,41 +217,25 @@ export default function ResultsView() {
     queryKey: ['teacherDayDistribution', activeVersionId],
     queryFn: () => getTeacherDayDistribution(activeVersionId),
   });
-  const { data: coursesData } = useQuery({
-    queryKey: ['courses'],
-    queryFn: getCourses,
-  });
+  const courses = useMemo(() => listedCourses(overviewData), [overviewData]);
 
   // 基础统计：从 overviewData 计算
   const baseStats = useMemo(() => {
     const matrix = overviewData?.matrix || {};
     let examCount = 0;
-    const allTeachers = new Set<string>();
-    const allRooms = new Set<string>();
-    const allClasses = new Set<string>();
-    const allCourses = new Set<string>();
-    let patrolCount = 0;
-
-    Object.values(matrix).forEach((daySlots: any) => {
-      Object.values(daySlots).forEach((exams: any[]) => {
-        exams.forEach((exam: any) => {
-          examCount += (exam.classrooms?.length || 0);
-          allCourses.add(exam.course_name);
-
-          exam.classrooms?.forEach((cr: any) => {
-            allRooms.add(cr.classroom_name);
-            cr.classes?.forEach((cls: any) => {
-              allClasses.add(cls.class_name);
-            });
-          });
-
-          exam.teachers?.forEach((t: any) => {
-            allTeachers.add(t.teacher_name);
-            if (t.role === 'patrol') {
-              patrolCount++;
-            }
-          });
+    const allTeachers = new Set<number>();
+    const allRooms = new Set<number>();
+    const allClasses = new Set<number>();
+    const allCourses = new Set<number>();
+    Object.values(matrix).forEach(daySlots => {
+      Object.values(daySlots).flat().forEach(exam => {
+        examCount++;
+        allCourses.add(exam.course_id);
+        exam.classrooms.forEach(room => {
+          allRooms.add(room.classroom_id);
+          room.classes.forEach(cls => allClasses.add(cls.class_id));
         });
+        exam.teachers.forEach(t => allTeachers.add(t.teacher_id));
       });
     });
 
@@ -319,9 +245,9 @@ export default function ResultsView() {
       roomCount: allRooms.size,
       classCount: allClasses.size,
       courseCount: allCourses.size,
-      patrolCount,
+      patrolCount: countPatrolDuties(patrolMatrixData?.matrix ?? {}),
     };
-  }, [overviewData]);
+  }, [overviewData, patrolMatrixData]);
 
   // 根据当前面板动态计算统计数据
   const stats = useMemo(() => {
@@ -343,7 +269,7 @@ export default function ResultsView() {
         let fixedCount = 0;
         let patrolCount = 0;
         teachers.forEach(t => {
-          (t.events || []).forEach((e: any) => {
+          (t.events || []).forEach(e => {
             if (e.role === 'fixed') fixedCount++;
             else if (e.role === 'patrol') patrolCount++;
           });
@@ -419,14 +345,14 @@ export default function ResultsView() {
         const usedDays = new Set<string>();
         rooms.forEach(room => {
           Object.keys(matrix[room] || {}).forEach(key => {
-            const day = key.split('-')[0];
+            const day = key.slice(0, key.lastIndexOf('-'));
             if (day) usedDays.add(day);
           });
         });
         return [
           { label: '使用教室', value: rooms.length, highlight: true },
           { label: '教室场次', value: totalExams },
-          { label: '人均使用', value: parseFloat(avgExams) },
+          { label: '室均场次', value: Number(avgExams), isDecimal: true },
           { label: '使用天数', value: usedDays.size },
           { label: '涉及班级', value: baseStats.classCount },
           { label: '涉及课程', value: baseStats.courseCount },
@@ -438,16 +364,16 @@ export default function ResultsView() {
         const matrix = patrolMatrixData?.matrix || {};
         const groupColors = patrolMatrixData?.group_colors || {};
         const groups = Object.keys(groupColors);
-        const totalAssignments = Object.values(matrix).reduce((sum: number, daySlots: any) => {
-          return sum + Object.values(daySlots).reduce((s: number, arr: any[]) => s + arr.length, 0);
-        }, 0);
-        const avgPerGroup = groups.length > 0 ? (totalAssignments / groups.length).toFixed(1) : 0;
+        const totalAssignments = countPatrolDuties(matrix);
+        const people = new Set(Object.values(matrix).flatMap(day =>
+          Object.values(day).flat().map(entry => entry.teacher_id))).size;
+        const avgPerTeacher = people ? totalAssignments / people : 0;
         return [
           { label: '流动监考人次', value: totalAssignments, highlight: true },
           { label: '监考分组', value: groups.length },
-          { label: '人均次数', value: parseFloat(avgPerGroup) },
-          { label: '分组数', value: groups.length },
-          { label: '监考教师', value: baseStats.teacherCount },
+          { label: '人均次数', value: Number(avgPerTeacher.toFixed(1)), isDecimal: true },
+          { label: '巡考天数', value: Object.keys(matrix).length },
+          { label: '流动监考教师', value: people },
           { label: '涉及课程', value: baseStats.courseCount },
         ];
       }
@@ -460,7 +386,7 @@ export default function ResultsView() {
         return [
           { label: '涉及班级', value: classes.length, highlight: true },
           { label: '考试场次', value: totalExams },
-          { label: '班均场次', value: parseFloat(avgExams) },
+          { label: '班均场次', value: Number(avgExams), isDecimal: true },
           { label: '使用教室', value: baseStats.roomCount },
           { label: '涉及课程', value: baseStats.courseCount },
           { label: '监考教师', value: baseStats.teacherCount },
@@ -469,7 +395,6 @@ export default function ResultsView() {
 
       case 'courses': {
         // 课程详情：显示课程统计
-        const courses = coursesData?.items || [];
         const totalExams = courses.reduce((sum, c) => sum + (c.exam_count || 0), 0);
         const totalStudents = courses.reduce((sum, c) => sum + (c.student_count || 0), 0);
         return [
@@ -492,7 +417,7 @@ export default function ResultsView() {
           { label: '流动监考人次', value: baseStats.patrolCount },
         ];
     }
-  }, [currentPanel, baseStats, teacherGanttData, classroomMatrixData, patrolMatrixData, batchClassData, coursesData, teacherDayData]);
+  }, [currentPanel, baseStats, teacherGanttData, classroomMatrixData, patrolMatrixData, batchClassData, courses, teacherDayData]);
 
   const renderPanel = () => {
     switch (currentPanel) {
@@ -588,7 +513,7 @@ export default function ResultsView() {
             {isAdmin && !versionsError && activeVersionId && selected?.period_id && !selected.active && currentVersionStatus === 'draft' && (
               <button
                 onClick={() => {
-                  const currentVersion = versionsData?.find((v: any) => v.id === activeVersionId);
+                  const currentVersion = versionsData?.find(v => v.id === activeVersionId);
                   if (currentVersion) {
                     setDeleteModal({
                       open: true,
@@ -710,12 +635,11 @@ export default function ResultsView() {
           versionId={activeVersionId}
           versionNo={filteredVersions.find(v => v.id === activeVersionId)?.version_no || ''}
           versionStatus={currentVersionStatus}
-          onExport={handleExport}
         />
       )}
 
         {/* Right Stats Panel */}
-        <aside className="hidden md:block w-[280px] flex-shrink-0">
+        <aside className="w-full md:w-[280px] flex-shrink-0">
           <div className="glass-card rounded-3xl p-5 sticky top-24">
             <h3 className="font-display text-sm font-medium text-[#1F2328] dark:text-[#E6EDF3] mb-1">
               数据统计
@@ -725,10 +649,10 @@ export default function ResultsView() {
             </p>
             <div className="space-y-3">
               {stats.map((stat, index) => {
-                const isDecimal = (stat as any).isDecimal;
+                const isDecimal = 'isDecimal' in stat && stat.isDecimal;
                 const displayValue = typeof stat.value === 'number' ? stat.value : 0;
                 const intPart = Math.floor(displayValue);
-                const decimalPart = isDecimal ? `.${String(displayValue % 1).slice(2, 3) || '0'}` : '';
+                const decimalPart = isDecimal ? displayValue.toFixed(1).slice(-2) : '';
                 
                 return (
                   <div
@@ -764,7 +688,7 @@ export default function ResultsView() {
                 刷新数据
               </button>
               {canExport && (!canExportVersion ? (
-                <p className="text-xs">草稿和归档仅供查看，暂不支持导出。</p>
+                <p className="text-xs">请先读取完整版本列表再导出。</p>
               ) : (
                 <button
                   onClick={() => setExportModalOpen(true)}
@@ -782,20 +706,20 @@ export default function ResultsView() {
   );
 }
 
-function OverviewCellModal({ date, slot, matrixData, onClose }: { date: string; slot: string; matrixData?: any; onClose: () => void }) {
+function OverviewCellModal({ date, slot, matrixData, onClose }: { date: string; slot: string; matrixData?: OverviewMatrixResponse; onClose: () => void }) {
   const matrix = matrixData?.matrix || {};
   const slotExams = matrix[date]?.[slot] || [];
   const [examsOpen, setExamsOpen] = useState(true);
 
   // 统计教室数量（每场考试的每个教室都算）
-  const classroomCount = slotExams.reduce((count: number, exam: any) => {
+  const classroomCount = slotExams.reduce((count: number, exam) => {
     return count + (exam.classrooms?.length || 0);
   }, 0);
 
   // 收集流动监考教师
   const patrolTeachers = Array.from(new Set(
-    slotExams.flatMap((e: any) =>
-      (e.teachers || []).filter((t: any) => t.role === 'patrol').map((t: any) => t.teacher_name)
+    slotExams.flatMap((e) =>
+      (e.teachers || []).filter((t) => t.role === 'patrol').map((t) => t.teacher_name)
     )
   ));
 
@@ -804,7 +728,7 @@ function OverviewCellModal({ date, slot, matrixData, onClose }: { date: string; 
       <div className="flex items-center justify-between mb-5">
         <div>
           <h3 className="font-display text-lg font-medium text-[#1F2328] dark:text-[#E6EDF3]">
-            {date} {slot} ({slotLabels[slot]})
+            {date} {slot} {slotExams[0]?.time_range}
           </h3>
           <p className="text-xs text-[#8C959F] dark:text-[#8B949E] mt-1">
             共 {slotExams.length} 场考试
@@ -835,10 +759,10 @@ function OverviewCellModal({ date, slot, matrixData, onClose }: { date: string; 
             {slotExams.length === 0 ? (
               <p className="text-sm text-[#C8CDD3] dark:text-[#484F58] py-4 text-center">该时段暂无考试安排。</p>
             ) : (
-              slotExams.map((exam: any, examIdx: number) => {
+              slotExams.map((exam, examIdx: number) => {
                 const classrooms = exam.classrooms || [];
-                const fixedTeachers = (exam.teachers || []).filter((t: any) => t.role === 'fixed');
-                const examPatrolTeachers = (exam.teachers || []).filter((t: any) => t.role === 'patrol');
+                const fixedTeachers = (exam.teachers || []).filter((t) => t.role === 'fixed');
+                const examPatrolTeachers = (exam.teachers || []).filter((t) => t.role === 'patrol');
 
                 return (
                   <div key={examIdx} className="bg-[#F9FAFB] dark:bg-[#21262D] rounded-xl p-4">
@@ -847,7 +771,7 @@ function OverviewCellModal({ date, slot, matrixData, onClose }: { date: string; 
                       <div className="flex-1">
                         <div className="flex items-center gap-2 mb-1">
                           <span className="text-sm font-medium text-[#1F2328] dark:text-[#E6EDF3]">{exam.course_name}</span>
-                          <span className={`inline-flex px-1.5 py-0.5 rounded-full text-[10px] ${exam.course_type === '公共课' ? 'bg-[#6395C3]/10 text-[#6395C3]' : 'bg-[#D4A373]/10 text-[#D4A373]'}`}>{exam.course_type}</span>
+                          <span className={`inline-flex px-1.5 py-0.5 rounded-full text-[10px] ${exam.course_type === 'public' ? 'bg-[#6395C3]/10 text-[#6395C3]' : 'bg-[#D4A373]/10 text-[#D4A373]'}`}>{courseType(exam.course_type)}</span>
                           {exam.exam_label && (
                             <span className="inline-flex px-1.5 py-0.5 rounded-full text-[10px] bg-[#6B9B8A]/10 text-[#6B9B8A]">{exam.exam_label}卷</span>
                           )}
@@ -863,7 +787,7 @@ function OverviewCellModal({ date, slot, matrixData, onClose }: { date: string; 
                     <div className="mb-3">
                       <div className="text-[10px] text-[#8C959F] dark:text-[#8B949E] mb-1.5">考试教室</div>
                       <div className="flex flex-wrap gap-2">
-                        {classrooms.map((cr: any, crIdx: number) => (
+                        {classrooms.map((cr, crIdx: number) => (
                           <div key={crIdx} className="flex items-center gap-1.5 px-2 py-1 bg-white/60 dark:bg-[#161B22]/80 rounded-lg">
                             <Building2 size={12} className="text-[#D4A373]" />
                             <span className="text-xs text-[#1F2328] dark:text-[#E6EDF3]">{cr.classroom_name}</span>
@@ -877,8 +801,8 @@ function OverviewCellModal({ date, slot, matrixData, onClose }: { date: string; 
                     <div className="mb-3">
                       <div className="text-[10px] text-[#8C959F] dark:text-[#8B949E] mb-1.5">涉考班级</div>
                       <div className="flex flex-wrap gap-1.5">
-                        {classrooms.flatMap((cr: any) =>
-                          (cr.classes || []).map((cls: any, clsIdx: number) => (
+                        {classrooms.flatMap((cr) =>
+                          (cr.classes || []).map((cls, clsIdx: number) => (
                             <span key={clsIdx} className="inline-flex items-center gap-1 px-2 py-0.5 bg-[#6395C3]/10 text-[#6395C3] rounded text-[10px]">
                               {cls.class_name} ({cls.student_count}人)
                               <span className="text-[#6395C3]/60">@{cr.classroom_name}</span>
@@ -894,7 +818,7 @@ function OverviewCellModal({ date, slot, matrixData, onClose }: { date: string; 
                         <div>
                           <div className="text-[10px] text-[#8C959F] dark:text-[#8B949E] mb-1">固定监考</div>
                           <div className="flex flex-wrap gap-1">
-                            {fixedTeachers.map((t: any, tIdx: number) => (
+                            {fixedTeachers.map((t, tIdx: number) => (
                               <span key={tIdx} className="inline-flex items-center gap-1 px-2 py-0.5 bg-[#D4A373]/10 text-[#D4A373] rounded text-[10px]">
                                 <Users size={10} />
                                 {t.teacher_name}
@@ -908,7 +832,7 @@ function OverviewCellModal({ date, slot, matrixData, onClose }: { date: string; 
                         <div>
                           <div className="text-[10px] text-[#8C959F] dark:text-[#8B949E] mb-1">流动监考</div>
                           <div className="flex flex-wrap gap-1">
-                            {examPatrolTeachers.map((t: any, tIdx: number) => (
+                            {examPatrolTeachers.map((t, tIdx: number) => (
                               <span key={tIdx} className="inline-flex items-center gap-1 px-2 py-0.5 bg-[#6B9B8A]/10 text-[#6B9B8A] rounded text-[10px]">
                                 <Route size={10} />
                                 {t.teacher_name}
@@ -932,8 +856,23 @@ function OverviewCellModal({ date, slot, matrixData, onClose }: { date: string; 
 
 /* ==================== Sub Panels ==================== */
 
-// 辅助函数：格式化日期列标题
-function formatDateColumn(dateKey: string, matrix: any): string {
+function courseType(value: string) {
+  return value === 'public' ? '公共课' : value === 'major' ? '专业课' : value;
+}
+
+// 同一教师在同一天的同半天巡考只计一次。
+function countPatrolDuties(matrix: PatrolMatrixResponse['matrix']) {
+  const duties = new Set<string>();
+  for (const [day, slots] of Object.entries(matrix)) {
+    for (const [code, teachers] of Object.entries(slots)) {
+      const half = code === 'T1' || code === 'T2' ? 'am' : 'pm';
+      for (const teacher of teachers) duties.add([day, half, teacher.teacher_id].join('/'));
+    }
+  }
+  return duties.size;
+}
+
+function formatDateColumn(dateKey: string, matrix: OverviewMatrixResponse['matrix'] | PatrolMatrixResponse['matrix']): string {
   // 尝试从矩阵数据中获取 day_name
   const slots = ['T1', 'T2', 'T3', 'T4'];
   for (const slot of slots) {
@@ -954,7 +893,7 @@ function formatDateColumn(dateKey: string, matrix: any): string {
   return dateKey;
 }
 
-function OverviewPanel({ searchQuery: _searchQuery, matrixData, onCellClick }: { searchQuery: string; matrixData?: any; onCellClick?: (date: string, slot: string) => void }) {
+function OverviewPanel({ searchQuery: _searchQuery, matrixData, onCellClick }: { searchQuery: string; matrixData?: OverviewMatrixResponse; onCellClick?: (date: string, slot: string) => void }) {
   const matrix = matrixData?.matrix || {};
   // ISO 日期字符串可直接字典序排序
   const dates = Object.keys(matrix).sort();
@@ -1006,7 +945,6 @@ function OverviewPanel({ searchQuery: _searchQuery, matrixData, onCellClick }: {
               <tr key={slot} className="data-table-row">
                 <td className="px-4 py-3 font-medium text-[#1F2328] dark:text-[#E6EDF3] whitespace-nowrap">
                   {slot}
-                  <div className="text-[10px] text-[#C8CDD3] dark:text-[#484F58] font-normal">{slotLabels[slot]}</div>
                 </td>
                 {dates.slice(0, 10).map((date) => {
                   const exams = matrix[date]?.[slot] || [];
@@ -1018,6 +956,7 @@ function OverviewPanel({ searchQuery: _searchQuery, matrixData, onCellClick }: {
                           className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-[#6B9B8A]/10 text-[#6B9B8A] hover:bg-[#6B9B8A]/20 transition-colors cursor-pointer"
                         >
                           {exams.length} 场
+                          <span className="text-[10px]">{exams[0].time_range}</span>
                         </button>
                       ) : (
                         <span className="text-[#C8CDD3] dark:text-[#484F58]">-</span>
@@ -1205,7 +1144,7 @@ function TeacherLoadPanel({ searchQuery, activeVersionId }: { searchQuery: strin
     .filter((t) => t.teacher_name.toLowerCase().includes(searchQuery.toLowerCase()))
     .map((t) => {
       const examCount = t.events?.length || 0;
-      const maxSlots = t.max_slots || 5;
+      const maxSlots = t.max_slots ?? 0;
       return { ...t, examCount, maxSlots, loadRate: maxSlots > 0 ? (examCount / maxSlots) * 100 : 0 };
     })
     .sort((a, b) => b.loadRate - a.loadRate);
@@ -1227,7 +1166,7 @@ function TeacherLoadPanel({ searchQuery, activeVersionId }: { searchQuery: strin
             </div>
             <div className="w-24 flex-shrink-0">
               <div className="text-sm font-medium text-[#1F2328] dark:text-[#E6EDF3]">{t.teacher_name}</div>
-              <div className="text-[10px] text-[#8C959F] dark:text-[#8B949E]">{typeLabels[t.teacher_type] || '未知'}</div>
+              <div className="text-[10px] text-[#8C959F] dark:text-[#8B949E]">{typeLabels[t.teacher_type ?? ''] || '未知'}</div>
             </div>
             <div className="flex-1">
               <div className="flex items-center justify-between mb-1">
@@ -1426,7 +1365,7 @@ function ClassroomPanel({
                     <span className="ml-2 text-xs text-[#8C959F] dark:text-[#8B949E]">({roomExams.length} 场)</span>
                   </div>
                   <div className="grid gap-2" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))' }}>
-                    {roomExams.map((exam: any, i: number) => (
+                    {roomExams.map((exam, i: number) => (
                       <div key={i} className="text-xs bg-[#F9FAFB] dark:bg-[#21262D] rounded-xl p-3 space-y-1.5">
                         <div className="text-[#1F2328] dark:text-[#E6EDF3] font-medium">{exam.course_name}</div>
                         <div className="flex items-center justify-between gap-2">
@@ -1479,14 +1418,7 @@ function PatrolPanel({ activeVersionId }: { activeVersionId: number | null }) {
   const days = Object.keys(matrix).sort();
   const slots = ['T1', 'T2', 'T3', 'T4'];
 
-  // 计算总人次
-  let totalCount = 0;
-  days.forEach(day => {
-    slots.forEach(slot => {
-      const assignments = matrix[day]?.[slot] || [];
-      totalCount += assignments.length;
-    });
-  });
+  const totalCount = countPatrolDuties(matrix);
 
   return (
     <div className="glass-card rounded-3xl p-6">
@@ -1514,7 +1446,6 @@ function PatrolPanel({ activeVersionId }: { activeVersionId: number | null }) {
               <tr key={slot} className="data-table-row">
                 <td className="px-4 py-3">
                   <div className="text-sm font-medium text-[#1F2328] dark:text-[#E6EDF3]">{slot}</div>
-                  <div className="text-[10px] text-[#C8CDD3] dark:text-[#484F58]">{slotLabels[slot]}</div>
                 </td>
                 {days.map((day) => {
                   const assignments = matrix[day]?.[slot] || [];
@@ -1522,13 +1453,13 @@ function PatrolPanel({ activeVersionId }: { activeVersionId: number | null }) {
                     <td key={day} className="px-3 py-3 text-center">
                       {assignments.length > 0 ? (
                         <span className="flex flex-col items-center gap-1">
-                          {assignments.map((t: any, ti: number) => (
+                          {assignments.map((t, ti: number) => (
                             <span
                               key={ti}
                               className="inline-flex px-2 py-1 rounded-lg text-[10px]"
                               style={{
-                                backgroundColor: `${groupColors[t.patrol_group_name] || '#6B9B8A'}20`,
-                                color: groupColors[t.patrol_group_name] || '#6B9B8A',
+                                backgroundColor: `${groupColors[t.patrol_group_name ?? ''] || '#6B9B8A'}20`,
+                                color: groupColors[t.patrol_group_name ?? ''] || '#6B9B8A',
                               }}
                             >
                               {t.teacher_name}
@@ -1693,16 +1624,16 @@ function CoursePanel({
   collapseAll: () => void;
   activeVersionId: number | null;
 }) {
-  const { data: coursesData, isLoading } = useQuery({
-    queryKey: ['courses'],
-    queryFn: getCourses,
+  const { data: overview, isLoading } = useQuery({
+    queryKey: ['examOverviewMatrix', activeVersionId],
+    queryFn: () => getExamOverviewMatrix(activeVersionId),
   });
 
   if (isLoading) {
     return <div className="glass-card rounded-3xl p-6 text-center text-[#8C959F]">加载中...</div>;
   }
 
-  const courseList = coursesData?.items || [];
+  const courseList = listedCourses(overview);
   const filtered = courseList.filter((c) =>
     c.name.toLowerCase().includes(searchQuery.toLowerCase())
   );
@@ -1744,12 +1675,12 @@ function CoursePanel({
                     <span className="text-sm font-medium text-[#1F2328] dark:text-[#E6EDF3]">{course.name}</span>
                     <span
                       className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-medium ${
-                        course.course_type === '公共课'
+                        course.course_type === 'public'
                           ? 'bg-[#6395C3]/10 text-[#6395C3]'
                           : 'bg-[#D4A373]/10 text-[#D4A373]'
                       }`}
                     >
-                      {course.course_type}
+                      {courseType(course.course_type)}
                     </span>
                   </div>
                 </div>
@@ -1791,12 +1722,12 @@ function CourseExamDetail({ courseId, activeVersionId }: { courseId: number; act
   return (
     <div className="px-4 pb-4 border-t border-[#F3F4F6] dark:border-[#30363D]">
       <div className="mt-3 space-y-2">
-        {courseDetailData.exams?.map((exam: any, i: number) => {
+        {courseDetailData.exams?.map((exam, i: number) => {
           // 后端返回 classrooms 数组，每个元素包含 classroom_name 和 classes 数组
           const classrooms = exam.classrooms || [];
-          const items: { room: string; classInfo: string }[] = classrooms.map((c: any) => {
+          const items: { room: string; classInfo: string }[] = classrooms.map((c) => {
             const classNames = c.classes
-              ?.map((cl: any) => `${cl.class_name}(${cl.student_count}人)`)
+              ?.map((cl) => `${cl.class_name}(${cl.student_count}人)`)
               .join('、') || '-';
             return { room: c.classroom_name, classInfo: classNames };
           });

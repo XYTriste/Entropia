@@ -1,711 +1,264 @@
-"""
-考试排考系统 - 导出服务
+"""Excel、JSON 与 SQL 都使用同一份逐场、逐室、逐岗的报表数据。"""
 
-提供排考结果的多种格式导出：
-- Excel 多 Sheet 导出 (openpyxl)
-  - 总览表、教师监考表、班级通知表、考场签到表、流动监考巡查表
-- JSON 格式导出
-- SQL 格式导出
-"""
-
-import json
-from datetime import datetime, timezone, timedelta
+from collections import defaultdict
 from io import BytesIO
-from typing import Any
+from unicodedata import east_asian_width
 
+from fastapi import HTTPException
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import raiseload, selectinload
 
-from app.models.class_ import Class
-from app.models.classroom import Classroom
-from app.models.exam import Exam, ExamStatus
-from app.services.current_schedule import duty_key
-from app.models.exam_classroom import ExamClassroom
-from app.models.exam_classroom_class import ExamClassroomClass
-from app.models.exam_teacher import ExamTeacher
-from app.models.schedule_version import ScheduleVersion, ScheduleVersionStatus
-from app.models.teacher import Teacher
-from app.models.time_slot import TimeSlot
+from app.schemas.exports import ReportSlot
+from app.services.export_data import ExportData, load_export
+from app.services.export_sql import render_sql
+from app.services.result_data import DAY_NAMES
 
-# 国内时区 UTC+8
-CN_TZ = timezone(timedelta(hours=8))
-
-
-# ============================================================
-# 样式常量
-# ============================================================
-
-HEADER_FILL = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
+STATS = "教师监考场次统计表"
+HEADER_FILL = PatternFill(fgColor="366092", fill_type="solid")
 HEADER_FONT = Font(color="FFFFFF", bold=True, size=11)
-BORDER = Border(
-    left=Side(style="thin"),
-    right=Side(style="thin"),
-    top=Side(style="thin"),
-    bottom=Side(style="thin"),
-)
-CENTER_ALIGN = Alignment(horizontal="center", vertical="center", wrap_text=True)
-DAY_NAMES = {1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五"}
+EDGE = Side(style="thin", color="C3CFDF")
+BORDER = Border(left=EDGE, right=EDGE, top=EDGE, bottom=EDGE)
+CENTER = Alignment(horizontal="center", vertical="center", wrap_text=True)
+NORMAL = Alignment(vertical="center", wrap_text=True)
 
 
-def _set_header_style(cell):
-    """设置表头样式"""
-    cell.fill = HEADER_FILL
-    cell.font = HEADER_FONT
-    cell.alignment = CENTER_ALIGN
-    cell.border = BORDER
-
-
-def _set_cell_style(cell):
-    """设置普通单元格样式"""
-    cell.alignment = Alignment(vertical="center", wrap_text=True)
-    cell.border = BORDER
-
-
-def _auto_width(worksheet, min_width: int = 10, max_width: int = 40):
-    """自动调整列宽"""
-    for column_cells in worksheet.columns:
-        length = max(len(str(cell.value or "")) for cell in column_cells)
-        col_letter = get_column_letter(column_cells[0].column)
-        adjusted_width = min(max(length + 2, min_width), max_width)
-        worksheet.column_dimensions[col_letter].width = adjusted_width
-
-
-# ============================================================
-# 数据加载
-# ============================================================
-
-
-async def _load_exams_with_relations(db: AsyncSession, version_id: int | None = None) -> list[Exam]:
-    """加载所有考试及其关联数据
-
-    Args:
-        version_id: 如果指定，仅导出版本对应的考试数据（需是PUBLISHED状态）
-    """
-    query = select(Exam).execution_options(populate_existing=True)
-
-    # 如果指定版本且是 PUBLISHED，只导出该版本数据
-    if version_id:
-        version_result = await db.execute(
-            select(ScheduleVersion).where(ScheduleVersion.id == version_id)
-        )
-        version = version_result.scalar_one_or_none()
-        if version and version.status == ScheduleVersionStatus.PUBLISHED:
-            # PUBLISHED 版本的数据在 exams 表中，status=SCHEDULED
-            query = query.where(Exam.status == ExamStatus.SCHEDULED)
-        elif version:
-            # 非 PUBLISHED 版本（draft/archived），数据在快照中
-            # 临时解析快照返回虚拟数据
-            return await _load_exams_from_snapshot(version.data_snapshot, db)
+def _write_row(sheet, row, values, *, header=False):
+    """按文本写入所有字符串，保留以等号开头的课程、教师、班级名和分组名。"""
+    if row > 1048576 or len(values) > 16384:
+        raise HTTPException(409, "报表超出 Excel 单表的行列限制。")
+    for i, value in enumerate(values, 1):
+        cell = sheet.cell(row, i)
+        if isinstance(value, str):
+            if len(value) > 32767:
+                raise HTTPException(409, "单元格文本过长，无法完整导出 Excel。")
+            cell.value = value
+            cell.data_type = "s"
         else:
-            return []
-
-    query = query.options(
-        raiseload("*"),
-        selectinload(Exam.course),
-        selectinload(Exam.time_slot),
-        selectinload(Exam.classroom_assignments).selectinload(ExamClassroom.class_assignments).selectinload(ExamClassroomClass.class_),
-        selectinload(Exam.classroom_assignments).selectinload(ExamClassroom.classroom),
-        selectinload(Exam.teacher_assignments).selectinload(ExamTeacher.teacher),
-    ).order_by(Exam.time_slot_id)
-
-    result = await db.execute(query)
-    return list(result.scalars().all())
-
-
-async def _load_exams_from_snapshot(snapshot_data: str | None, db: AsyncSession) -> list[dict]:
-    """从快照数据加载考试信息（用于非PUBLISHED版本）"""
-    if not snapshot_data:
-        return []
-
-    try:
-        snapshot = json.loads(snapshot_data)
-    except json.JSONDecodeError:
-        return []
-
-    # 返回快照中的原始数据（不转换为 Exam 模型）
-    return snapshot.get("exams", [])
-
-
-def _day_text(slot):
-    if not slot:
-        return ""
-    name = DAY_NAMES.get(slot.day_of_week, "")
-    return f"{slot.exam_date} {name}" if slot.period_id and slot.exam_date else name
-
-
-async def _load_time_slots(db: AsyncSession) -> list[TimeSlot]:
-    """导出只使用本次现行考表占用的时段。"""
-    result = await db.execute(
-        select(TimeSlot)
-        .execution_options(populate_existing=True)
-        .where(TimeSlot.id.in_(select(Exam.time_slot_id)))
-        .options(raiseload("*"), selectinload(TimeSlot.patrol_teachers))
-        .order_by(TimeSlot.id)
-    )
-    return list(result.scalars().all())
-
-
-async def _load_teachers(db: AsyncSession) -> list[Teacher]:
-    """加载所有教师"""
-    result = await db.execute(select(Teacher))
-    return list(result.scalars().all())
-
-
-async def _load_classrooms(db: AsyncSession) -> list[Classroom]:
-    """加载所有教室"""
-    result = await db.execute(select(Classroom))
-    return list(result.scalars().all())
-
-
-async def _load_classes(db: AsyncSession) -> list[Class]:
-    """加载所有班级"""
-    result = await db.execute(select(Class))
-    return list(result.scalars().all())
-
-
-# ============================================================
-# Excel 导出 - 主入口
-# ============================================================
-
-
-async def export_excel(db: AsyncSession, version_id: int | None = None) -> bytes:
-    """导出排考结果为 Excel 文件 (多 Sheet)
-
-    Args:
-        version_id: 可选，指定版本ID，仅导出版本对应的排考数据
-    """
-    wb = Workbook()
-
-    exams = await _load_exams_with_relations(db, version_id=version_id)
-    time_slots = await _load_time_slots(db)
-    teachers = await _load_teachers(db)
-    classrooms_data = await _load_classrooms(db)
-    classes_data = await _load_classes(db)
-
-    # Sheet 1: 排考总览表
-    _build_overview_sheet(wb.active, exams, time_slots, classrooms_data, teachers)
-    wb.active.title = "排考总览表"
-
-    # Sheet 2: 教师监考表
-    wb.create_sheet("教师监考表")
-    _build_teacher_sheet(wb["教师监考表"], exams, time_slots, teachers)
-
-    # Sheet 3: 班级通知表
-    wb.create_sheet("班级通知表")
-    _build_class_notice_sheet(wb["班级通知表"], exams, time_slots, classes_data, classrooms_data)
-
-    # Sheet 4: 考场签到表
-    wb.create_sheet("考场签到表")
-    _build_classroom_sign_sheet(wb["考场签到表"], exams, time_slots, classrooms_data)
-
-    # Sheet 5: 流动监考巡查表
-    wb.create_sheet("流动监考巡查表")
-    _build_patrol_sheet(wb["流动监考巡查表"], time_slots, teachers)
-
-    # Sheet 6: 教师监考场次统计表
-    wb.create_sheet("教师监考场次统计表")
-    _build_teacher_invigilation_stats_sheet(
-        wb["教师监考场次统计表"], exams, time_slots, teachers
-    )
-
-    buffer = BytesIO()
-    wb.save(buffer)
-    buffer.seek(0)
-    return buffer.read()
-
-
-async def export_teacher_stats_excel(
-    db: AsyncSession, version_id: int | None = None
-) -> bytes:
-    """单独导出教师监考场次统计表
-
-    Args:
-        version_id: 可选，指定版本ID，仅导出版本对应的排考数据
-    """
-    wb = Workbook()
-    exams = await _load_exams_with_relations(db, version_id=version_id)
-    time_slots = await _load_time_slots(db)
-    teachers = await _load_teachers(db)
-
-    _build_teacher_invigilation_stats_sheet(wb.active, exams, time_slots, teachers)
-    wb.active.title = "教师监考场次统计表"
-
-    buffer = BytesIO()
-    wb.save(buffer)
-    buffer.seek(0)
-    return buffer.read()
-
-
-# ---------- Sheet 1: 排考总览表 ----------
-
-
-def _build_overview_sheet(ws, exams, time_slots, classrooms, teachers):
-    """构建排考总览表（按考试-教室-班级粒度展开）"""
-    headers = [
-        "序号", "课程名称", "AB卷", "星期", "时段", "时间",
-        "教室", "监考教师", "班级", "人数",
-    ]
-    ws.append(headers)
-    for cell in ws[1]:
-        _set_header_style(cell)
-
-    ts_map = {ts.id: ts for ts in time_slots}
-    teacher_map = {t.id: t for t in teachers}
-    room_map = {r.id: r for r in classrooms}
-
-    row_idx = 1
-    seq = 0
-    prev_course_label = None
-
-    for exam in sorted(exams, key=lambda e: (e.time_slot_id or 0, e.course.name)):
-        ts = ts_map.get(exam.time_slot_id) if exam.time_slot_id else None
-        day_str = _day_text(ts)
-        time_str = f"{ts.start_time}-{ts.end_time}" if ts else ""
-        label_str = exam.exam_label.value if exam.exam_label else ""
-        course_label = (exam.course.name, label_str)
-
-        # 同一课程（含AB卷标签相同）只增加一次序号
-        if course_label != prev_course_label:
-            seq += 1
-            prev_course_label = course_label
-
-        # 构建教室 -> 监考教师的映射
-        room_teachers: dict[int, list[str]] = {}
-        exam_fixed_teachers: list[str] = []
-        for et in exam.teacher_assignments:
-            if et.role.value == "fixed":
-                t = teacher_map.get(et.teacher_id)
-                if t:
-                    if et.classroom_id:
-                        room_teachers.setdefault(et.classroom_id, []).append(t.name)
-                    else:
-                        exam_fixed_teachers.append(t.name)
-
-        # 按教室-班级展开为行
-        for ec in exam.classroom_assignments:
-            room = room_map.get(ec.classroom_id)
-            room_name = room.name if room else f"教室{ec.classroom_id}"
-            teachers_in_room = room_teachers.get(ec.classroom_id, [])
-            if teachers_in_room:
-                teacher_str = "、".join(teachers_in_room)
-            elif exam_fixed_teachers:
-                teacher_str = "、".join(exam_fixed_teachers)
-            else:
-                teacher_str = ""
-
-            if ec.class_assignments:
-                for ca in ec.class_assignments:
-                    cls_name = ca.class_.name if hasattr(ca, "class_") and ca.class_ else ""
-                    row_idx += 1
-                    ws.append([
-                        seq, exam.course.name, label_str, day_str,
-                        ts.slot_code if ts else "", time_str, room_name,
-                        teacher_str, cls_name, ca.student_count,
-                    ])
-                    for cell in ws[row_idx]:
-                        _set_cell_style(cell)
-            else:
-                # 兼容：没有班级明细时，只输出教室总人数一行
-                row_idx += 1
-                ws.append([
-                    seq, exam.course.name, label_str, day_str,
-                    ts.slot_code if ts else "", time_str, room_name,
-                    teacher_str, "", ec.total_students,
-                ])
-                for cell in ws[row_idx]:
-                    _set_cell_style(cell)
-
-    _auto_width(ws)
-
-
-# ---------- Sheet 2: 教师监考表 ----------
-
-
-def _build_teacher_sheet(ws, exams, time_slots, teachers):
-    """构建教师监考表"""
-    headers = ["教师姓名", "教师类型", "星期", "时段", "时间", "课程", "AB卷", "监考角色", "教室"]
-    ws.append(headers)
-    for cell in ws[1]:
-        _set_header_style(cell)
-
-    ts_map = {ts.id: ts for ts in time_slots}
-    room_map = {}
-    for exam in exams:
-        for ec in exam.classroom_assignments:
-            room_name = ec.classroom.name if hasattr(ec, "classroom") and ec.classroom else f"教室{ec.classroom_id}"
-            room_map[ec.classroom_id] = room_name
-
-    teacher_exams: dict[int, list[dict]] = {}
-    for exam in exams:
-        ts = ts_map.get(exam.time_slot_id) if exam.time_slot_id else None
-        for et in exam.teacher_assignments:
-            if et.teacher_id not in teacher_exams:
-                teacher_exams[et.teacher_id] = []
-            info = {
-                "day": _day_text(ts),
-                "slot": ts.slot_code if ts else "",
-                "time": f"{ts.start_time}-{ts.end_time}" if ts else "",
-                "course": exam.course.name,
-                "label": exam.exam_label.value if exam.exam_label else "",
-                "role": "固定监考" if et.role.value == "fixed" else "流动监考",
-                "room": "",
-            }
-            if et.role.value == "fixed" and et.classroom_id:
-                info["room"] = room_map.get(et.classroom_id, f"教室{et.classroom_id}")
-            teacher_exams[et.teacher_id].append(info)
-
-    row_idx = 1
-    for teacher in sorted(teachers, key=lambda t: t.name):
-        if teacher.id not in teacher_exams:
-            continue
-        for info in sorted(teacher_exams[teacher.id], key=lambda x: (x["day"], x["slot"])):
-            row_idx += 1
-            type_str = "专任" if teacher.teacher_type.value == "full_time" else "兼职"
-            ws.append([
-                teacher.name, type_str, info["day"], info["slot"],
-                info["time"], info["course"], info["label"], info["role"], info["room"],
-            ])
-            for cell in ws[row_idx]:
-                _set_cell_style(cell)
-
-    _auto_width(ws)
-
-
-# ---------- Sheet 3: 班级通知表 ----------
-
-
-def _build_class_notice_sheet(ws, exams, time_slots, classes_data, classrooms_data):
-    """构建班级通知表"""
-    headers = ["班级名称", "年级", "星期", "时段", "时间", "课程", "AB卷", "考场", "考生数"]
-    ws.append(headers)
-    for cell in ws[1]:
-        _set_header_style(cell)
-
-    ts_map = {ts.id: ts for ts in time_slots}
-    class_map = {c.id: c for c in classes_data}
-    room_map = {r.id: r for r in classrooms_data}
-
-    row_idx = 1
-    for exam in sorted(exams, key=lambda e: e.time_slot_id or 0):
-        ts = ts_map.get(exam.time_slot_id) if exam.time_slot_id else None
-        for ec in exam.classroom_assignments:
-            for ca in ec.class_assignments:
-                cls = class_map.get(ca.class_id)
-                if not cls:
-                    continue
-                room = room_map.get(ec.classroom_id)
-                row_idx += 1
-                ws.append([
-                    cls.name, cls.grade,
-                    _day_text(ts),
-                    ts.slot_code if ts else "",
-                    f"{ts.start_time}-{ts.end_time}" if ts else "",
-                    exam.course.name,
-                    exam.exam_label.value if exam.exam_label else "",
-                    room.name if room else f"教室{ec.classroom_id}",
-                    ca.student_count,
-                ])
-                for cell in ws[row_idx]:
-                    _set_cell_style(cell)
-
-    _auto_width(ws)
-
-
-# ---------- Sheet 4: 考场签到表 ----------
-
-
-def _build_classroom_sign_sheet(ws, exams, time_slots, classrooms_data):
-    """构建考场签到表"""
-    headers = ["教室名称", "星期", "时段", "时间", "课程", "AB卷", "应到人数", "监考教师"]
-    ws.append(headers)
-    for cell in ws[1]:
-        _set_header_style(cell)
-
-    ts_map = {ts.id: ts for ts in time_slots}
-    teacher_map = {}
-    for exam in exams:
-        for et in exam.teacher_assignments:
-            if hasattr(et, "teacher") and et.teacher:
-                teacher_map[et.teacher_id] = et.teacher.name
-    room_map = {r.id: r for r in classrooms_data}
-
-    row_idx = 1
-    for exam in sorted(exams, key=lambda e: e.time_slot_id or 0):
-        ts = ts_map.get(exam.time_slot_id) if exam.time_slot_id else None
-        for ec in exam.classroom_assignments:
-            room = room_map.get(ec.classroom_id)
-            fixed_t = []
-            for et in exam.teacher_assignments:
-                if et.role.value == "fixed" and et.classroom_id == ec.classroom_id:
-                    name = teacher_map.get(et.teacher_id, f"教师{et.teacher_id}")
-                    fixed_t.append(name)
-
-            row_idx += 1
-            ws.append([
-                room.name if room else f"教室{ec.classroom_id}",
-                _day_text(ts),
-                ts.slot_code if ts else "",
-                f"{ts.start_time}-{ts.end_time}" if ts else "",
-                exam.course.name,
-                exam.exam_label.value if exam.exam_label else "",
-                ec.total_students,
-                "; ".join(fixed_t),
-            ])
-            for cell in ws[row_idx]:
-                _set_cell_style(cell)
-
-    _auto_width(ws)
-
-
-# ---------- Sheet 5: 流动监考巡查表 ----------
-
-
-def _build_patrol_sheet(ws, time_slots, teachers):
-    """构建流动监考巡查表"""
-    width = max([3, *(len(t.patrol_teachers) for t in time_slots)])
-    headers = ["星期", "时段", "时间", *(f"流动监考{i+1}" for i in range(width))]
-    ws.append(headers)
-    for cell in ws[1]:
-        _set_header_style(cell)
-
-    teacher_map = {t.id: t for t in teachers}
-
-    row_idx = 1
-    for ts in sorted(time_slots, key=lambda t: (str(t.exam_date or t.day_of_week), t.slot_code)):
-        patrol_names = []
-        for pt in ts.patrol_teachers:
-            t = teacher_map.get(pt.teacher_id)
-            patrol_names.append(t.name if t else f"教师{pt.teacher_id}")
-        while len(patrol_names) < width:
-            patrol_names.append("")
-
-        row_idx += 1
-        ws.append([
-            _day_text(ts),
-            ts.slot_code,
-            f"{ts.start_time}-{ts.end_time}",
-            *patrol_names,
-        ])
-        for cell in ws[row_idx]:
-            _set_cell_style(cell)
-
-    _auto_width(ws)
-
-
-# ---------- Sheet 6: 教师监考场次统计表 ----------
-
-
-def _build_teacher_invigilation_stats_sheet(ws, exams, time_slots, teachers):
-    """构建教师监考场次统计表（矩阵格式）
-
-    格式与教务处模板一致：
-    - 前8列为固定信息：序号、学院、教工号、姓名、联系电话、类别、本次承担任务、承担监考场次
-    - 后续列为日期×时段矩阵，每天4个时段，有监考填1
-    """
-    # 保留跨周的每个真实日期。矩阵反映值守节次，合计与发布时采用同一计场口径。
-    fixed_cols = 8
-    by_id = {s.id: s for s in time_slots}
-    days = {}
-    teacher_slot_map = {}
-    loads = {}
-
-    def register(tid, slot, role):
-        teacher_slot_map.setdefault(tid, set()).add(slot.id)
-        loads.setdefault(tid, set()).add(
-            duty_key(role, slot.id, slot.exam_date or slot.day_of_week, slot.slot_code)
+            cell.value = value
+        cell.border = BORDER
+        cell.alignment = CENTER if header else NORMAL
+        if header:
+            cell.fill = HEADER_FILL
+            cell.font = HEADER_FONT
+    if header:
+        sheet.row_dimensions[row].height = 23
+
+
+def _sheet(wb, name, header, records):
+    ws = wb.create_sheet(name)
+    _write_row(ws, 1, header, header=True)
+    for row, record in enumerate(records, 2):
+        _write_row(ws, row, record)
+    for i, column in enumerate(ws.columns, 1):
+        width = max(
+            sum(2 if east_asian_width(c) in "WFA" else 1 for c in str(cell.value or ""))
+            for cell in column
         )
+        ws.column_dimensions[get_column_letter(i)].width = min(max(width + 3, 10), 44)
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
 
-    for slot in sorted(time_slots, key=lambda s: (str(s.exam_date or s.day_of_week), s.slot_code)):
-        day = str(slot.exam_date) if slot.exam_date else DAY_NAMES.get(slot.day_of_week, "")
-        days.setdefault(day, {})[slot.slot_code] = slot.id
-        for post in slot.patrol_teachers:
-            register(post.teacher_id, slot, "patrol")
-    for exam in exams:
-        slot = by_id.get(exam.time_slot_id)
-        if slot:
-            for post in exam.teacher_assignments:
-                register(post.teacher_id, slot, post.role)
 
+def _date(slot: ReportSlot):
+    return slot.exam_date or DAY_NAMES[slot.day_of_week]
+
+
+def _when(slot: ReportSlot):
+    day = DAY_NAMES[slot.day_of_week]
+    if slot.exam_date:
+        day = f"{slot.exam_date} {day}"
+    return [day, slot.slot_code, f"{slot.start_time}-{slot.end_time}"]
+
+
+def _rooms(data: ExportData):
+    overview, notices, signin = [], [], []
+    for index, exam in enumerate(data.report.exams, 1):
+        course = [exam.course_name, exam.exam_label]
+        when = _when(exam.time_slot)
+        for room in exam.classrooms:
+            staff = "、".join(
+                p.teacher_name
+                for p in exam.teachers
+                if p.role == "fixed" and p.classroom_id == room.classroom_id
+            )
+            signin.append([room.classroom_name, *when, *course, room.total_students, staff])
+            base = [index, *course, *when, room.classroom_name, staff]
+            if not room.classes:
+                overview.append([*base, None, room.total_students])
+            for group in room.classes:
+                overview.append([*base, group.class_name, group.student_count])
+                notices.append(
+                    [
+                        group.class_name,
+                        data.grades.get(group.class_id),
+                        *when,
+                        *course,
+                        room.classroom_name,
+                        group.student_count,
+                    ]
+                )
+    return overview, notices, signin
+
+
+def _teacher_rows(data: ExportData):
+    """固定监考按室列出，巡考按节次列出，同一节次的多门课程合并显示。"""
+    records = {}
+    for exam in data.report.exams:
+        rooms = {r.classroom_id: r.classroom_name for r in exam.classrooms}
+        for post in exam.teachers:
+            slot = exam.time_slot
+            key = (
+                post.teacher_name,
+                post.teacher_id,
+                _date(slot),
+                slot.slot_code,
+                post.role,
+                post.classroom_id,
+            )
+            kind = {"full_time": "专任", "part_time": "兼职"}.get(
+                data.teacher_types.get(post.teacher_id)
+            )
+            role = "固定监考" if post.role == "fixed" else "流动监考"
+            location = (
+                rooms.get(post.classroom_id) if post.role == "fixed" else post.patrol_group_name
+            )
+            record = records.setdefault(
+                key, [post.teacher_name, kind, *_when(slot), [], [], role, location]
+            )
+            record[5].append(exam.course_name)
+            if exam.exam_label:
+                record[6].append(exam.exam_label)
+    for key in sorted(records):
+        row = records[key]
+        row[5] = "、".join(row[5])
+        row[6] = "、".join(row[6])
+        yield row
+
+
+def _patrol_rows(data: ExportData):
+    teams = {p.time_slot_id: p for p in data.report.patrol_teachers}
+    groups = {
+        (e.time_slot.id, t.teacher_id): t.patrol_group_name
+        for e in data.report.exams
+        for t in e.teachers
+        if t.role == "patrol" and t.patrol_group_name
+    }
+    for sid, slot in data.slots.items():
+        team = teams.get(sid)
+        names = []
+        if team:
+            for tid, name in zip(team.teacher_ids, team.teacher_names, strict=True):
+                group = groups.get((sid, tid))
+                names.append(f"{name}（{group}）" if group else name)
+        yield [*_when(slot), *names]
+
+
+def _stats(wb, data: ExportData):
+    """每个真实日期保留四节，逐节标记值守，合计栏按固定逐节、巡考半天计。"""
+    ws = wb.create_sheet(STATS)
+    days = defaultdict(dict)
+    for sid, slot in data.slots.items():
+        days[_date(slot)][slot.slot_code] = sid
     header = ["序号", "学院", "教工号", "姓名", "联系电话", "类别", "本次承担任务", "承担监考场次"]
     for day in days:
-        header.extend([day, "", "", ""])
-    ws.append(header)
-    ws.append([""] * fixed_cols + ["1","2","3","4"] * len(days))
-    for row in (1, 2):
-        for cell in ws[row]:
-            _set_header_style(cell)
-        ws.row_dimensions[row].height = 22
+        header.extend([day, None, None, None])
+    _write_row(ws, 1, header, header=True)
+    _write_row(ws, 2, [None] * 8 + ["1", "2", "3", "4"] * len(days), header=True)
     for i in range(len(days)):
-        start = fixed_cols + i * 4 + 1
-        ws.merge_cells(start_row=1, start_column=start, end_row=1, end_column=start+3)
-
-    # ---------- 数据行 ----------
-    sorted_teachers = sorted(teachers, key=lambda t: t.id)
-    for seq, teacher in enumerate(sorted_teachers, 1):
-        slots = teacher_slot_map.get(teacher.id, set())
-        type_str = "专职" if teacher.teacher_type.value == "full_time" else "兼职"
-
-        row_data = [
-            seq,       # 序号
-            "",        # 学院
-            "",        # 教工号
-            teacher.name,
-            "",        # 联系电话
-            type_str,
-            "",        # 本次承担任务（留空）
-            len(loads.get(teacher.id, ())),
-        ]
-
-        for periods in days.values():
-            row_data.extend(1 if periods.get(f"T{i}") in slots else "" for i in range(1, 5))
-
-        ws.append(row_data)
-        row_num = ws.max_row
-        for cell in ws[row_num]:
-            _set_cell_style(cell)
-            # 序号、监考场次居中
-            if cell.column == 1 or cell.column == 8:
-                cell.alignment = Alignment(horizontal="center", vertical="center")
-            # 姓名单元格左对齐
-            if cell.column == 4:
-                cell.alignment = Alignment(horizontal="left", vertical="center")
-
-    # ---------- 列宽调整 ----------
-    # 固定列
-    col_widths = [6, 12, 10, 10, 12, 8, 14, 14]
-    for i, w in enumerate(col_widths, 1):
-        ws.column_dimensions[get_column_letter(i)].width = w
-
-    # 动态列统一宽度
-    for col in range(fixed_cols + 1, ws.max_column + 1):
-        ws.column_dimensions[get_column_letter(col)].width = 5.5
-
-    # 冻结窗格：冻结前8列和前2行
+        start = 9 + i * 4
+        ws.merge_cells(start_row=1, start_column=start, end_row=1, end_column=start + 3)
+    for seq, teacher in enumerate(data.report.teacher_workload, 1):
+        tid = teacher.teacher_id
+        kind = {"full_time": "专职", "part_time": "兼职"}.get(data.teacher_types.get(tid))
+        values = [seq, None, None, teacher.teacher_name, None, kind, None, teacher.total_slots]
+        for slots in days.values():
+            values.extend(
+                1 if slots.get(f"T{i}") in data.occupied[tid] else None for i in range(1, 5)
+            )
+        _write_row(ws, seq + 2, values)
+    for col, width in enumerate([7, 12, 12, 18, 14, 10, 16, 16] + [6] * (4 * len(days)), 1):
+        ws.column_dimensions[get_column_letter(col)].width = width
     ws.freeze_panes = "I3"
 
 
-# ============================================================
-# JSON 导出
-# ============================================================
-
-
-async def export_json(db: AsyncSession, version_id: int | None = None) -> dict[str, Any]:
-    """导出排考结果为 JSON 格式
-
-    Args:
-        version_id: 可选，指定版本ID，仅导出版本对应的排考数据
-    """
-    exams = await _load_exams_with_relations(db, version_id=version_id)
-    time_slots = await _load_time_slots(db)
-    ts_map = {ts.id: ts for ts in time_slots}
-
-    exam_list = []
-    for exam in exams:
-        ts = ts_map.get(exam.time_slot_id) if exam.time_slot_id else None
-        exam_data = {
-            "id": exam.id,
-            "course_id": exam.course_id,
-            "course_name": exam.course.name,
-            "course_type": exam.course.course_type.value,
-            "exam_label": exam.exam_label.value if exam.exam_label else None,
-            "status": exam.status.value,
-            "is_locked": exam.is_locked,
-            "time_slot": {
-                "id": ts.id,
-                **({"exam_date":ts.exam_date.isoformat(), "period_id":ts.period_id} if ts.period_id else {}),
-                "day_of_week": ts.day_of_week,
-                "slot_code": ts.slot_code,
-                "start_time": ts.start_time,
-                "end_time": ts.end_time,
-            } if ts else None,
-            "classrooms": [
-                {
-                    "classroom_id": ec.classroom_id,
-                    "classroom_name": ec.classroom.name if hasattr(ec, "classroom") and ec.classroom else None,
-                    "total_students": ec.total_students,
-                    "classes": [
-                        {"class_id": ca.class_id, "student_count": ca.student_count}
-                        for ca in ec.class_assignments
-                    ],
-                }
-                for ec in exam.classroom_assignments
+def _workbook(data: ExportData, *, stats_only=False):
+    wb = Workbook()
+    report = data.report
+    status = {"draft": "草稿", "published": "已发布", "archived": "归档"}
+    scope = status.get(report.version_status, "现行考表")
+    if report.version_id:
+        scope += f" · 版本 #{report.version_id}"
+    if report.period_id:
+        scope += f" · 批次 #{report.period_id}"
+    wb.properties.title = f"{STATS if stats_only else '排考结果'} · {scope}"
+    wb.properties.description = f"导出时间 {report.export_time}"
+    wb.remove(wb.active)
+    if not stats_only:
+        overview, notices, signin = _rooms(data)
+        _sheet(
+            wb,
+            "排考总览表",
+            [
+                "序号",
+                "课程名称",
+                "AB卷",
+                "星期",
+                "时段",
+                "时间",
+                "教室",
+                "监考教师",
+                "班级",
+                "人数",
             ],
-            "teachers": [
-                {
-                    "teacher_id": et.teacher_id,
-                    "teacher_name": et.teacher.name if hasattr(et, "teacher") and et.teacher else None,
-                    "role": et.role.value,
-                    "classroom_id": et.classroom_id,
-                }
-                for et in exam.teacher_assignments
-            ],
-        }
-        exam_list.append(exam_data)
+            overview,
+        )
+        _sheet(
+            wb,
+            "教师监考表",
+            ["教师姓名", "教师类型", "星期", "时段", "时间", "课程", "AB卷", "监考角色", "教室"],
+            _teacher_rows(data),
+        )
+        _sheet(
+            wb,
+            "班级通知表",
+            ["班级名称", "年级", "星期", "时段", "时间", "课程", "AB卷", "考场", "考生数"],
+            notices,
+        )
+        _sheet(
+            wb,
+            "考场签到表",
+            ["教室名称", "星期", "时段", "时间", "课程", "AB卷", "应到人数", "监考教师"],
+            signin,
+        )
+        width = max(3, max((len(t.teacher_ids) for t in data.report.patrol_teachers), default=0))
+        _sheet(
+            wb,
+            "流动监考巡查表",
+            ["星期", "时段", "时间", *(f"流动监考{i+1}" for i in range(width))],
+            _patrol_rows(data),
+        )
+    _stats(wb, data)
+    for sheet in wb:
+        sheet.oddHeader.center.text = scope
+        sheet.oddFooter.right.text = "第 &P 页，共 &N 页"
+    output = BytesIO()
+    wb.save(output)
+    return output.getvalue()
 
-    return {
-        "export_time": datetime.now(CN_TZ).isoformat(),
-        "total_exams": len(exam_list),
-        "exams": exam_list,
-    }
+
+async def export_excel(db: AsyncSession, version_id: int | None = None) -> bytes:
+    return _workbook(await load_export(db, version_id))
 
 
-# ============================================================
-# SQL 导出
-# ============================================================
+async def export_teacher_stats_excel(db: AsyncSession, version_id: int | None = None) -> bytes:
+    return _workbook(await load_export(db, version_id), stats_only=True)
+
+
+async def export_json(db: AsyncSession, version_id: int | None = None) -> dict:
+    return (await load_export(db, version_id)).report.model_dump(mode="json")
 
 
 async def export_sql(db: AsyncSession, version_id: int | None = None) -> str:
-    """导出排考结果为 SQL INSERT 语句
-
-    Args:
-        version_id: 可选，指定版本ID，仅导出版本对应的排考数据
-    """
-    exams = await _load_exams_with_relations(db, version_id=version_id)
-
-    lines: list[str] = [
-        "-- 考试排考系统 - 排考结果 SQL 导出",
-        f"-- 导出时间: {datetime.now(CN_TZ).isoformat()}",
-        f"-- 版本ID: {version_id if version_id else '全部'}",
-        "BEGIN;",
-        "",
-    ]
-
-    for exam in exams:
-        # 快照数据是字典格式，需要特殊处理
-        if isinstance(exam, dict):
-            label = f"'{exam.get('exam_label', '')}'" if exam.get('exam_label') else "NULL"
-            lines.append(
-                f"-- 快照数据: course_id={exam.get('course_id')}, time_slot_id={exam.get('time_slot_id')}"
-            )
-            continue
-
-        label = f"'{exam.exam_label.value}'" if exam.exam_label else "NULL"
-        lines.append(
-            f"INSERT INTO exams (id, course_id, time_slot_id, exam_label, status, is_locked, created_at, updated_at) "
-            f"VALUES ({exam.id}, {exam.course_id}, {exam.time_slot_id or 'NULL'}, {label}, "
-            f"'{exam.status.value}', {str(exam.is_locked).lower()}, NOW(), NOW()) "
-            f"ON CONFLICT (id) DO UPDATE SET time_slot_id = EXCLUDED.time_slot_id, status = EXCLUDED.status;"
-        )
-
-        for ec in exam.classroom_assignments:
-            lines.append(
-                f"INSERT INTO exam_classrooms (exam_id, classroom_id, total_students) "
-                f"VALUES ({ec.exam_id}, {ec.classroom_id}, {ec.total_students}) "
-                f"ON CONFLICT (exam_id, classroom_id) DO UPDATE SET total_students = EXCLUDED.total_students;"
-            )
-
-        for et in exam.teacher_assignments:
-            role = et.role.value
-            cid = et.classroom_id if et.classroom_id else "NULL"
-            lines.append(
-                f"INSERT INTO exam_teachers (exam_id, teacher_id, role, classroom_id) "
-                f"VALUES ({et.exam_id}, {et.teacher_id}, '{role}', {cid}) "
-                f"ON CONFLICT (exam_id, teacher_id, role) DO NOTHING;"
-            )
-
-    lines.extend(["", "COMMIT;"])
-    return "\n".join(lines)
+    return render_sql((await load_export(db, version_id)).report)

@@ -4,11 +4,21 @@ import csv
 from io import BytesIO, StringIO
 
 import pytest
-from openpyxl import Workbook
-from sqlalchemy import func, select
+from openpyxl import Workbook, load_workbook
+from sqlalchemy import event, func, select
 from sqlalchemy.exc import IntegrityError
 
-from app.models import Class, Classroom, Course, CourseClass, Major, Student, Teacher
+from app.models import (
+    AuditLog,
+    Class,
+    Classroom,
+    Course,
+    CourseClass,
+    Major,
+    Student,
+    Teacher,
+    TimeSlot,
+)
 from app.services.import_service import (
     ImportErrorReport,
     import_classrooms_csv,
@@ -18,6 +28,7 @@ from app.services.import_service import (
     import_teachers_csv,
     validate_all_data,
 )
+from app.services.import_templates import generate_all_in_one_template
 
 TEACHERS = ("name", "teacher_type", "max_slots")
 CLASSROOMS = ("name", "capacity", "room_type", "building", "floor")
@@ -152,23 +163,13 @@ class TestClassroomImport:
         assert "容量" in result.errors[0]
         assert await count_rows(db_session, Classroom) == 0
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=pytest.fail.Exception,
-        reason="同名教室在 flush 时触发唯一约束，尚未转换成导入报告",
-    )
     async def test_import_classrooms_duplicate_name(self, db_session):
         data = csv_text(
             CLASSROOMS,
             ("A-101", 80, "regular", "A楼", 1),
             ("A-101", 100, "regular", "A楼", 2),
         )
-        try:
-            result = await import_classrooms_csv(db_session, data)
-        except IntegrityError as exc:
-            if "UNIQUE constraint failed: classrooms.name" in str(exc.orig):
-                pytest.fail("同名教室应返回带行号的错误报告")
-            raise
+        result = await import_classrooms_csv(db_session, data)
         assert result.error_count == 1
         assert "A-101" in result.errors[0] and "第3行" in result.errors[0]
         assert result.success_count == await count_rows(db_session, Classroom) == 0
@@ -336,7 +337,8 @@ class TestImportReports:
             f"{API}/import/teachers", files={"file": ("teachers.csv", content, "text/csv")}
         )
         assert response.status_code == 200
-        assert response.json() == {
+        payload = response.json()
+        legacy = {
             "code": 0,
             "success": True,
             "success_count": 1,
@@ -344,6 +346,8 @@ class TestImportReports:
             "errors": [],
             "warnings": [],
         }
+        assert {key: payload[key] for key in legacy} == legacy
+        assert payload["data"]["committed"] is True
         assert await db_session.scalar(select(Teacher.name)) == "教师,甲"
 
     async def test_validate_empty_data(self, db_session):
@@ -422,9 +426,6 @@ class TestExcelImport:
             select(Course.id)
         )
 
-    @pytest.mark.xfail(
-        strict=True, raises=pytest.fail.Exception, reason="全量导入某表校验失败时仍会提交其他表"
-    )
     async def test_cascade_import_rolls_back_on_error(self, client, db_session):
         workbook = Workbook()
         workbook.active.title = "专业"
@@ -440,5 +441,412 @@ class TestExcelImport:
         report = response.json()["data"]
         assert report["success"] is False
         assert report["sheets"][1]["error_count"] == 1
-        if await count_rows(db_session, Major):
-            pytest.fail("后续工作表校验失败时必须回滚前面写入的专业")
+        assert report["committed"] is False
+        assert await count_rows(db_session, Major) == 0
+
+
+IMPORT_TABLES = (Major, Teacher, Classroom, Class, Course, CourseClass, Student)
+
+
+async def assert_counts(db, expected=0, *, audits=0):
+    for model in IMPORT_TABLES:
+        assert await count_rows(db, model) == expected, model.__name__
+    assert await count_rows(db, AuditLog) == audits
+
+
+async def post_workbook(client, workbook, *, entity=None, dry_run=False):
+    url = f"{API}/import-excel/{entity}" if entity else f"{API}/import-excel-all"
+    content = workbook if isinstance(workbook, bytes) else workbook_bytes(workbook)
+    result = await client.post(
+        url, params={"dry_run": dry_run}, files={"file": ("导入.xlsx", content)}
+    )
+    assert result.status_code == 200, result.text
+    return result.json()["data"]
+
+
+def full_template():
+    return load_workbook(BytesIO(generate_all_in_one_template()))
+
+
+def single_sheet(headers, *rows):
+    book = Workbook()
+    book.active.append(headers)
+    for row in rows:
+        book.active.append(row)
+    return book
+
+
+class TestWorkbookPreflight:
+    async def test_whole_workbook_dry_run_performs_no_writes(
+        self, client, engine, db_session, sample_time_slots
+    ):
+        """即使后续回滚也不能先插入试运行数据。反向表顺序仍能解析新外键。"""
+        await db_session.commit()
+        workbook = full_template()
+        workbook.move_sheet("学生", offset=-6)
+        workbook["课程班级关联"].title = "course-classes"
+        workbook["学生"]["A2"] = 347
+        workbook["学生"]["A2"].number_format = "000000"
+        data = workbook_bytes(workbook)
+        writes = []
+
+        def observe(conn, cursor, statement, params, ctx, many):
+            if statement.upper().lstrip().startswith(("INSERT ", "UPDATE ", "DELETE ")):
+                writes.append(statement)
+
+        event.listen(engine.sync_engine, "before_cursor_execute", observe)
+        try:
+            preview = await post_workbook(client, data, dry_run=True)
+            assert preview["success"] is preview["dry_run"] is True
+            assert preview["committed"] is False and preview["success_count"] == 0
+            assert preview["valid_count"] == preview["total_count"] == 7
+            assert all(s["success_count"] == 0 and s["valid_count"] == 1 for s in preview["sheets"])
+            assert writes == []
+            await assert_counts(db_session)
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", observe)
+
+        result = await post_workbook(client, data)
+        assert result["success"] is result["committed"] is True
+        assert result["dry_run"] is False
+        assert result["success_count"] == 7
+        await assert_counts(db_session, 1, audits=1)
+        assert await db_session.scalar(select(Student.student_no)) == "000347"
+        assert await db_session.scalar(select(AuditLog.action)) == "api_write"
+
+    @pytest.mark.parametrize("dry_run", [True, False])
+    async def test_last_sheet_errors_report_physical_cells(
+        self, client, db_session, sample_time_slots, dry_run
+    ):
+        book = full_template()
+        book["学生"].append([])
+        book["学生"].append(["STU000002", "李四", "不存在的班级", 1])
+        book["学生"].append(["STU000001", "重号", "计算机科学与技术大一1班", 1])
+        result = await post_workbook(client, book, dry_run=dry_run)
+        assert result["success"] is result["committed"] is False
+        assert result["total_count"] == 9 and result["valid_count"] == 7
+        assert result["error_count"] == 2 and result["success_count"] == 0
+        assert all(s["success_count"] == 0 for s in result["sheets"])
+        assert [(i["sheet_name"], i["row"], i["column"], i["cell"]) for i in result["issues"]] == [
+            ("学生", 4, "class_name", "C4"),
+            ("学生", 5, "student_no", "A5"),
+        ]
+        await assert_counts(db_session)
+
+    async def test_recheck_database_on_submit(self, client, db_session, sample_time_slots):
+        book = full_template()
+        assert (await post_workbook(client, book, dry_run=True))["success"]
+        db_session.add(Classroom(name=" A101 ", capacity=7))
+        await db_session.commit()
+        result = await post_workbook(client, book)
+        assert result["committed"] is False
+        assert result["issues"][0]["entity"] == "classrooms"
+        assert result["issues"][0]["cell"] == "A2"
+        assert (await db_session.scalars(select(Classroom.capacity))).all() == [7]
+        assert await count_rows(db_session, Major) == await count_rows(db_session, AuditLog) == 0
+
+    @pytest.mark.parametrize(
+        ("kind", "message"),
+        [
+            ("missing", "缺少工作表"),
+            ("extra", "未知工作表"),
+            ("duplicate", "工作表重复"),
+            ("empty", "没有数据行"),
+            ("empty-header", "缺少表头"),
+            ("duplicate-column", "列名重复"),
+            ("unknown-column", "无法识别的列名"),
+            ("no-header", "没有表头的数据列"),
+        ],
+    )
+    async def test_invalid_structure_blocks_every_sheet(
+        self, client, db_session, sample_time_slots, kind, message
+    ):
+        book = full_template()
+        sheet = book["专业"]
+        if kind == "missing":
+            book.remove(sheet)
+        elif kind == "extra":
+            book.create_sheet("多余工作表")
+        elif kind == "duplicate":
+            book.create_sheet("majors")
+        elif kind == "empty":
+            sheet.delete_rows(2)
+        elif kind == "empty-header":
+            sheet["A1"] = None
+        elif kind == "duplicate-column":
+            sheet["B1"] = " Name "
+        elif kind == "unknown-column":
+            sheet["B1"] = "nmae"
+        elif kind == "no-header":
+            sheet["C2"] = "未知字段"
+        report = await post_workbook(client, book)
+        assert report["committed"] is report["success"] is False
+        assert any(message in issue["message"] for issue in report["issues"]), report
+        await assert_counts(db_session)
+
+    async def test_cross_sheet_failures_are_reported_together(
+        self, client, db_session, sample_time_slots
+    ):
+        book = full_template()
+        book["班级"]["B2"] = "未知专业"
+        book["课程班级关联"]["A2"] = "未知课程"
+        book["教室"]["E2"] = "3.5"
+        book["教师"]["C2"] = "=2+3"
+        result = await post_workbook(client, book)
+        errors = {(i["entity"], i["cell"]) for i in result["issues"]}
+        assert errors == {
+            ("classes", "B2"),
+            ("classrooms", "E2"),
+            ("teachers", "C2"),
+            ("course-classes", "A2"),
+            ("course-classes", "B2"),
+            ("students", "C2"),
+        }
+        await assert_counts(db_session)
+
+    async def test_database_failure_in_last_table_rolls_back_all(
+        self, client, engine, db_session, sample_time_slots
+    ):
+        db_session.add(Major(name="保留已有记录"))
+        await db_session.commit()
+        executed = []
+
+        def reject_students(conn, cursor, statement, params, ctx, many):
+            if statement.startswith("INSERT INTO "):
+                table = statement.split()[2]
+                executed.append(table)
+                if table == "students":
+                    raise IntegrityError(statement, params, ValueError("不应回显数据库原始错误"))
+
+        event.listen(engine.sync_engine, "before_cursor_execute", reject_students)
+        try:
+            result = await post_workbook(client, full_template())
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", reject_students)
+        assert executed == [model.__tablename__ for model in IMPORT_TABLES]
+        assert result["success"] is result["committed"] is False
+        assert result["issues"][0]["entity"] == "students"
+        assert result["issues"][0]["row"] == 2
+        assert "回滚" in result["errors"][0] and "不应回显" not in str(result)
+        assert result["success_count"] == 0 and all(
+            s["success_count"] == 0 for s in result["sheets"]
+        )
+        assert (await db_session.scalars(select(Major.name))).all() == ["保留已有记录"]
+        for model in IMPORT_TABLES[1:] + (AuditLog,):
+            assert await count_rows(db_session, model) == 0
+
+
+class TestSingleSheetPreflight:
+    async def test_corrupt_file_and_wrong_sheet(self, client, db_session):
+        book = single_sheet(TEACHERS, ("教师甲", "full_time", 4))
+        book.active.title = "课程"
+        extra = single_sheet(TEACHERS, ("教师甲", "full_time", 4))
+        extra.create_sheet("第二张")
+        for payload in (b"broken", book, extra):
+            result = await post_workbook(client, payload, entity="teachers")
+            assert result["success"] is result["committed"] is False
+            assert result["error_count"] == 1
+        await assert_counts(db_session)
+
+    async def test_csv_preview_reports_true_lines_and_no_writes(self, client, db_session):
+        content = csv_text(
+            TEACHERS, ("教师\n甲", "full_time", 3), (), ("教师乙", "full_time", "-1")
+        )
+        result = await client.post(
+            f"{API}/import/teachers?dry_run=true",
+            files={"file": ("test.csv", content.encode("utf-8"))},
+        )
+        assert result.status_code == 200
+        payload = result.json()
+        assert payload["success"] is payload["data"]["committed"] is False
+        assert payload["data"]["valid_count"] == 1
+        assert payload["data"]["issues"][0]["cell"] == "C5"
+        assert payload["errors"] == payload["data"]["errors"]
+        await assert_counts(db_session)
+
+    async def test_preview_single_sheet_and_repeated_teacher_warning(self, client, db_session):
+        book = single_sheet(TEACHERS, ("教师甲", "full_time", 4))
+        pre = await post_workbook(client, book, entity="teachers", dry_run=True)
+        assert pre["valid_count"] == 1 and pre["success_count"] == 0
+        assert pre["success"] and not pre["committed"]
+        await assert_counts(db_session)
+        assert (await post_workbook(client, book, entity="teachers"))["success"]
+        repeat = await post_workbook(client, book, entity="teachers", dry_run=True)
+        assert repeat["success"] and "重名" in repeat["warnings"][0]
+        assert await count_rows(db_session, Teacher) == await count_rows(db_session, AuditLog) == 1
+
+    @pytest.mark.parametrize(
+        ("column", "invalid"),
+        [
+            ("student_count", "-1"),
+            ("student_count", "人数"),
+            ("student_count", 2147483648),
+            ("name", " " * 8),
+            ("grade", 0),
+            ("grade", 5),
+            ("major_id", 9999),
+            ("major_name", "未知专业"),
+        ],
+    )
+    async def test_class_values_not_coerced_to_defaults(self, client, db_session, column, invalid):
+        major = Major(name="数学")
+        db_session.add(major)
+        await db_session.flush()
+        fields = {
+            "name": "一班",
+            "major_name": "数学",
+            "major_id": major.id,
+            "grade": 1,
+            "student_count": 30,
+        }
+        fields[column] = invalid
+        book = single_sheet(list(fields), list(fields.values()))
+        result = await post_workbook(client, book, entity="classes")
+        assert result["success"] is False and result["issues"][0]["column"] == column
+        assert await count_rows(db_session, Class) == 0
+
+    async def test_major_id_and_name_must_match(self, client, db_session):
+        a, b = Major(name="数学"), Major(name="计算机")
+        db_session.add_all([a, b])
+        await db_session.flush()
+        book = single_sheet(
+            ["name", "grade", "major_name", "major_id"], ["一班", 1, "计算机", a.id]
+        )
+        result = await post_workbook(client, book, entity="classes")
+        assert result["issues"][0]["cell"] == "D2"
+        assert await count_rows(db_session, Class) == 0
+        valid = single_sheet(["name", "grade", "major_id"], ["一班", 1, b.id])
+        assert (await post_workbook(client, valid, entity="classes"))["committed"]
+        assert await db_session.scalar(select(Class.major_id)) == b.id
+
+    async def test_ambiguous_course_is_never_chosen(self, db_session, class_pair):
+        db_session.add_all([Course(name="算法"), Course(name="算法")])
+        await db_session.flush()
+        report = await import_course_classes_csv(db_session, csv_text(LINKS, ("算法", "一班", 1)))
+        assert not report.success and report.issues[0].column == "course_name"
+        assert "重名" in report.issues[0].message
+        assert await count_rows(db_session, CourseClass) == 0
+
+    async def test_public_slot_references(self, db_session, sample_time_slots):
+        t1, t2 = sample_time_slots[:2]
+        rows = [
+            ("不存在", "public", False, 1, 123456),
+            ("星期不一致", "public", False, 2, t1.id),
+            ("AB卷无后续", "public", True, 1, t2.id),
+            ("专业课误填", "major", False, "", t1.id),
+        ]
+        report = await import_courses_csv(db_session, csv_text(COURSES, *rows))
+        assert [e.cell for e in report.issues] == ["E2", "E3", "E4", "E5"]
+        assert await count_rows(db_session, Course) == 0
+
+    async def test_time_slot_invalid_clock_order_and_boolean(self, client, db_session):
+        rows = [
+            (1, "T1", "08:30", "10:00", True),
+            (1, "T2", "09:30", "11:00", False),
+            (2, "T1", "09:30", "08:00", True),
+            (3, "T3", "25:00", "15:30", True),
+            (4, "T4", "15:30", "17:00", "不清楚"),
+            (1, "T1", "08:30", "10:00", True),
+        ]
+        book = single_sheet(
+            ["day_of_week", "slot_code", "start_time", "end_time", "is_continuous"], *rows
+        )
+        result = await post_workbook(client, book, entity="time-slots")
+        assert [i["cell"] for i in result["issues"]] == ["C3", "D4", "C5", "E6", "B7"]
+        assert await count_rows(db_session, TimeSlot) == await count_rows(db_session, AuditLog) == 0
+
+
+@pytest.mark.parametrize(
+    ("case", "cell", "message"),
+    [
+        ("no_header", "A1", "缺少表头"),
+        ("no_rows", "A2", "没有数据行"),
+        ("empty_row", "A2", "没有数据行"),
+        ("spaces_only", "A2", "空白字符"),
+        ("spaces_after_valid", "B3", "空白字符"),
+        ("missing_name", "A2", "教师姓名为空"),
+    ],
+)
+async def test_blank_excel_input_locations(client, db_session, case, cell, message):
+    book = Workbook()
+    ws = book.active
+    if case != "no_header":
+        ws.append(TEACHERS)
+    if case == "empty_row":
+        ws.append([None, None, None])
+    elif case == "spaces_only":
+        ws.append(["　  ", " ", " "])
+    elif case == "spaces_after_valid":
+        ws.append(["张三", "full_time", 4])
+        ws.append([None, " ", None])
+    elif case == "missing_name":
+        ws.append([" ", "full_time", 3])
+    result = await post_workbook(client, book, entity="teachers")
+    assert result["error_count"] == 1 and result["committed"] is False
+    assert result["issues"][0]["cell"] == cell
+    assert message in result["issues"][0]["message"]
+    await assert_counts(db_session)
+
+
+async def test_validate_api_after_template_and_unlinked_course(
+    client, db_session, sample_time_slots
+):
+    empty = await client.get(f"{API}/import/validate")
+    assert empty.status_code == 200
+    assert empty.json()["data"]["valid"] is False
+    template = await client.get(f"{API}/templates/all-in-one")
+    assert (await post_workbook(client, template.content))["committed"]
+    db_session.add(Course(name="未关联"))
+    await db_session.flush()
+    check = await client.get(f"{API}/import/validate")
+    assert check.status_code == 200
+    report = check.json()["data"]
+    assert report["valid"] is True and report["errors"] == []
+    assert [w for w in report["warnings"] if "关联" in w] == ["课程 '未关联' 没有关联任何班级"]
+
+
+async def test_time_template_download_roundtrip(client, db_session):
+    template = await client.get(f"{API}/templates/time-slots")
+    assert template.status_code == 200
+    preview = await post_workbook(client, template.content, entity="time-slots", dry_run=True)
+    assert preview["success"] is True and preview["valid_count"] == 1
+    assert await count_rows(db_session, TimeSlot) == 0
+    submit = await post_workbook(client, template.content, entity="time-slots")
+    assert submit["committed"] is True and submit["success_count"] == 1
+    assert (await db_session.execute(select(TimeSlot.day_of_week, TimeSlot.slot_code))).all() == [
+        (1, "T1")
+    ]
+
+
+async def test_existing_course_class_replay_makes_no_change(client, db_session, class_pair, course):
+    book = single_sheet(LINKS, (course.name, "一班", 1))
+    first = await post_workbook(client, book, entity="course-classes")
+    assert first["success"] and first["committed"]
+    replay = await post_workbook(client, book, entity="course-classes")
+    assert replay["success"] and not replay["committed"]
+    assert replay["success_count"] == 0 and replay["warnings"] == ["第2行: 关联重复，已跳过"]
+    assert await count_rows(db_session, CourseClass) == await count_rows(db_session, AuditLog) == 1
+
+
+async def test_csv_batch_database_failure_rolls_back_previous_rows(client, engine, db_session):
+    data = csv_text(TEACHERS, ("张三", "full_time", 3), ("李四", "full_time", 4))
+    attempts = []
+
+    def reject_second_insert(conn, cursor, statement, params, ctx, many):
+        if statement.startswith("INSERT INTO teachers "):
+            attempts.append(statement)
+            if len(attempts) == 2:
+                raise IntegrityError(statement, params, ValueError("模拟第二行写入异常"))
+
+    event.listen(engine.sync_engine, "before_cursor_execute", reject_second_insert)
+    try:
+        res = await client.post(
+            f"{API}/import/teachers", files={"file": ("导入.csv", data.encode("utf-8"))}
+        )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", reject_second_insert)
+    assert res.status_code == 200 and len(attempts) == 2
+    assert res.json()["success_count"] == 0
+    report = res.json()["data"]
+    assert not report["committed"] and "回滚" in report["errors"][0]
+    await assert_counts(db_session)

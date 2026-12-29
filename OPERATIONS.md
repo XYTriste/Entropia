@@ -39,7 +39,7 @@ docker compose version
 
 ```powershell
 docker compose config --quiet
-docker compose build api
+docker compose build api nginx
 docker compose up -d --wait db
 docker compose run --rm --no-deps api python scripts/init_db.py --check
 ```
@@ -85,11 +85,12 @@ Start-Process 'http://localhost/api/time-slots/'
 
 | 入口 | 默认地址 |
 | --- | --- |
-| Nginx 静态前端 | [http://localhost/](http://localhost/) |
+| Nginx 默认 React 首页 | [http://localhost/](http://localhost/) |
+| 保留的旧版入口 | [原生 JS 页面](http://localhost/static/index.html) |
 | Swagger API 文档 | [http://localhost/docs](http://localhost/docs) |
 | 直接访问 FastAPI 文档 | [http://localhost:8000/docs](http://localhost:8000/docs) |
 
-React 开发前端单独启动，见[开发与运维手册](docs/操作手册.md)。
+Compose 由 Nginx 提供 React 构建产物，更新前端代码后要重新构建并更新 nginx 容器。单独运行 Vite 开发服务见[开发与运维手册](docs/操作手册.md)。
 
 ## 三、日常启停与测试
 
@@ -111,7 +112,7 @@ docker compose logs --tail 100 api
 首次录入可按专业、班级、学生、教师、教室、课程、课程班级关联的顺序进行。学生和课程班级关联需要已有班级，课程班级关联还需要已有课程。
 
 - 单条维护可在“基础数据”页面选择相应类型。
-- 批量导入可在“导入导出”页下载模板，按表头填写必填项后上传。核对每张表的成功数、错误和警告。如有失败，先确认实际入库情况再重试。
+- 批量导入时先下载模板、替换示例行并预检。全量模板需要七张非空表。核对有效行和警告后确认整批写入。若报告有错，先按工作表和单元格修订并重新预检。网络中断时先核对资料及审计再重试。见[导入说明](docs/data-io.md)。
 - 批量删除前核实选中范围和关联的考试、教师与班级。保留必要备份。
 
 ## 五、排考流程
@@ -124,11 +125,11 @@ docker compose logs --tail 100 api
 
 ## 六、结果查看与导出
 
-在“排考结果”页按总览、教师、教室、班级、课程查看安排。以页面上的版本提示为准。历史明细可按版本编号查询，导出仍只针对现行考表。
+在“排考结果”页切换现行考表或目标版本，按总览、教师、教室、班级、课程核对安排。管理员和导出员可导出现行、草稿、已发布和归档考表。分发前确认版本编号及状态。草稿只供审核。
 
-只有管理员和导出角色能导出现行考表。草稿与归档版导出暂停。Excel 包括排考总览、教师监考、班级通知、考场签到、流动监考巡查和教师监考场次统计。统计表按实际日期分列，固定岗按节计，巡考同半天虽可覆盖多节但只计一次。分发前检查导出文件内容和版本号。
+Excel 包括排考总览、教师监考、班级通知、考场签到、流动监考巡查和教师监考场次统计。统计表按实际日期分列，固定岗按节计，巡考同半天虽可覆盖多节但只计一次。
 
-JSON 与 SQL 供业务数据交换。**SQL 导出缺少部分关联表、基础数据和历史版本，不能用作数据库备份。**
+[按版本导出](docs/data-io.md)还支持单独的教师统计、JSON 和 SQL。SQL 只供预置匹配资料的隔离 PostgreSQL 空考表核对。**业务库备份请用完整数据库备份流程。**
 
 ## 七、手动微调
 

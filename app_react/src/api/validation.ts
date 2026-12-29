@@ -1,18 +1,7 @@
-export type ValidationStatus = 'passed' | 'failed' | 'unverified';
+import type { Schema } from './contract';
 
-interface ValidationIssue {
-  code: string;
-  message: string;
-  severity: 'error';
-  objects: Record<string, unknown>;
-  actual: unknown;
-  required: unknown;
-}
-
-interface ValidationReport {
-  valid: boolean;
-  issues: ValidationIssue[];
-}
+export type ValidationStatus = Schema['VersionSummary']['validation_status'];
+type ValidationReport = Schema['ScheduleValidation'];
 
 export interface ValidationFields {
   validation_status: ValidationStatus;
@@ -32,7 +21,7 @@ export function validationLabel(status?: ValidationStatus) {
 }
 
 // 只展示排考资源编号及日期节次，避免把名单、学号等附加字段带到界面。
-function objectSummary(objects: ValidationIssue['objects']) {
+function objectSummary(objects: Record<string, unknown>) {
   if (!objects || typeof objects !== 'object') return '';
   const parts: string[] = [];
   const labels = { course: '课程', class: '班级', classroom: '考场', teacher: '教师', exam: '考试', time_slot: '时段' };

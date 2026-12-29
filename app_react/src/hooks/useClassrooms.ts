@@ -3,7 +3,8 @@
  */
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import * as api from '@/api/classrooms'
-import type { ClassroomCreate, ClassroomUpdate, SearchParams } from '@/api/classrooms'
+import type { ClassroomCreate, ClassroomUpdate } from '@/api/classrooms'
+import type { SearchParams } from '@/api/types'
 
 const keys = {
   all: ['classrooms'] as const,

@@ -5,6 +5,7 @@ from datetime import date, datetime, timezone
 from io import BytesIO
 
 import pytest
+from fastapi import HTTPException
 from openpyxl import load_workbook
 
 from app.models import (
@@ -49,7 +50,7 @@ def monday_morning(day):
 
 
 @pytest.fixture
-async def published_schedule(db_session):
+async def old_published_without_snapshot(db_session):
     """同一考场两个班，同一巡考教师在时段表与考试表均有记录。"""
     major = Major(name="数学")
     first = Class(id=21, name="一班", grade=1, student_count=12, major=major)
@@ -93,9 +94,7 @@ async def published_schedule(db_session):
     return version.id
 
 
-@pytest.fixture
-async def draft_id(db_session, published_schedule):
-    """让草稿的卷别区别于现行考表，防止导出时忽略指定版本。"""
+def snapshot_for_test():
     snapshot = {
         "success": True,
         "exams": [
@@ -136,7 +135,59 @@ async def draft_id(db_session, published_schedule):
         "patrol_teachers": [],
         "violations": [],
     }
+    return snapshot
+
+
+def frozen_inputs():
+    return json.dumps(
+        {
+            "teachers": [
+                {"id": 41, "name": "陈老师", "teacher_type": "full_time", "max_slots": 5},
+                {"id": 42, "name": "丁老师", "teacher_type": "part_time", "max_slots": 3},
+            ],
+            "courses": [
+                {
+                    "id": 71,
+                    "name": "数据结构",
+                    "class_links": [
+                        {"class_": {"id": 21, "name": "一班", "grade": 1}},
+                        {"class_": {"id": 22, "name": "二班", "grade": 1}},
+                    ],
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+
+@pytest.fixture
+async def published_schedule(db_session, old_published_without_snapshot):
+    """显式版本必须有自己的快照。缺快照的旧发布标记由独立用例覆盖。"""
+    version = await db_session.get(ScheduleVersion, old_published_without_snapshot)
+    snapshot = snapshot_for_test()
+    exam = snapshot["exams"][0]
+    exam.update(exam_id=61, exam_label="A", is_locked=False)
+    room = exam["classrooms"][0]
+    room.update(student_count=30, class_ids=[21, 22])
+    room["class_assignments"].append({"class_id": 22, "class_name": "二班", "student_count": 18})
+    exam["teachers"].append(
+        {"teacher_id": 42, "teacher_name": "丁老师", "role": "patrol", "classroom_id": None}
+    )
+    snapshot["patrol_teachers"] = [
+        {"time_slot_id": 51, "teacher_ids": [42], "teacher_names": ["丁老师"]}
+    ]
+    version.data_snapshot = json.dumps(snapshot, ensure_ascii=False)
+    version.inputs_snapshot = frozen_inputs()
+    await db_session.flush()
+    return version.id
+
+
+@pytest.fixture
+async def draft_id(db_session, published_schedule):
+    """草稿卷别、班级和人数与现行表不同，教师名册按该版本冻结。"""
+    snapshot = snapshot_for_test()
     draft = ScheduleVersion(
+        inputs_snapshot=frozen_inputs(),
         version_no="draft",
         status=ScheduleVersionStatus.DRAFT,
         data_snapshot=json.dumps(snapshot, ensure_ascii=False),
@@ -171,8 +222,30 @@ class TestExcelExport:
             "人数",
         )
         assert sorted(rows) == [
-            (1, "数据结构", "A", "周一", "T1", TIME_RANGE, "A-101", "陈老师", "一班", 12),
-            (1, "数据结构", "A", "周一", "T1", TIME_RANGE, "A-101", "陈老师", "二班", 18),
+            (
+                1,
+                "数据结构",
+                "A",
+                "2026-06-01 周一",
+                "T1",
+                TIME_RANGE,
+                "A-101",
+                "陈老师",
+                "一班",
+                12,
+            ),
+            (
+                1,
+                "数据结构",
+                "A",
+                "2026-06-01 周一",
+                "T1",
+                TIME_RANGE,
+                "A-101",
+                "陈老师",
+                "二班",
+                18,
+            ),
         ]
 
     async def test_teacher_schedule(self, db_session, published_schedule):
@@ -190,8 +263,28 @@ class TestExcelExport:
             "教室",
         )
         assert rows == [
-            ("丁老师", "兼职", "周一", "T1", TIME_RANGE, "数据结构", "A", "流动监考", None),
-            ("陈老师", "专任", "周一", "T1", TIME_RANGE, "数据结构", "A", "固定监考", "A-101"),
+            (
+                "丁老师",
+                "兼职",
+                "2026-06-01 周一",
+                "T1",
+                TIME_RANGE,
+                "数据结构",
+                "A",
+                "流动监考",
+                None,
+            ),
+            (
+                "陈老师",
+                "专任",
+                "2026-06-01 周一",
+                "T1",
+                TIME_RANGE,
+                "数据结构",
+                "A",
+                "固定监考",
+                "A-101",
+            ),
         ]
 
     async def test_class_notices(self, db_session, published_schedule):
@@ -209,8 +302,8 @@ class TestExcelExport:
             "考生数",
         )
         assert sorted(rows) == [
-            ("一班", 1, "周一", "T1", TIME_RANGE, "数据结构", "A", "A-101", 12),
-            ("二班", 1, "周一", "T1", TIME_RANGE, "数据结构", "A", "A-101", 18),
+            ("一班", 1, "2026-06-01 周一", "T1", TIME_RANGE, "数据结构", "A", "A-101", 12),
+            ("二班", 1, "2026-06-01 周一", "T1", TIME_RANGE, "数据结构", "A", "A-101", 18),
         ]
 
     async def test_classroom_sign_in(self, db_session, published_schedule):
@@ -226,13 +319,13 @@ class TestExcelExport:
             "应到人数",
             "监考教师",
         )
-        assert row == ("A-101", "周一", "T1", TIME_RANGE, "数据结构", "A", 30, "陈老师")
+        assert row == ("A-101", "2026-06-01 周一", "T1", TIME_RANGE, "数据结构", "A", 30, "陈老师")
 
     async def test_patrol(self, db_session, published_schedule):
         workbook = load_workbook(BytesIO(await export_excel(db_session)))
         header, row = workbook["流动监考巡查表"].values
         assert header == ("星期", "时段", "时间", "流动监考1", "流动监考2", "流动监考3")
-        assert row == ("周一", "T1", TIME_RANGE, "丁老师", None, None)
+        assert row == ("2026-06-01 周一", "T1", TIME_RANGE, "丁老师", None, None)
 
     async def test_stats_match_standalone_download(self, db_session, published_schedule):
         """统计按工号顺序排列，同一教师的同一场巡考只统计一次。"""
@@ -289,6 +382,8 @@ class TestJsonExport:
         assert exam["is_locked"] is False
         assert exam["time_slot"] == {
             "id": 51,
+            "period_id": None,
+            "exam_date": "2026-06-01",
             "day_of_week": 1,
             "slot_code": "T1",
             "start_time": "08:30",
@@ -304,12 +399,24 @@ class TestJsonExport:
             30,
         )
         assert sorted(room["classes"], key=lambda item: item["class_id"]) == [
-            {"class_id": 21, "student_count": 12},
-            {"class_id": 22, "student_count": 18},
+            {"class_id": 21, "class_name": "一班", "student_count": 12},
+            {"class_id": 22, "class_name": "二班", "student_count": 18},
         ]
         assert sorted(exam["teachers"], key=lambda item: item["teacher_id"]) == [
-            {"teacher_id": 41, "teacher_name": "陈老师", "role": "fixed", "classroom_id": 31},
-            {"teacher_id": 42, "teacher_name": "丁老师", "role": "patrol", "classroom_id": None},
+            {
+                "teacher_id": 41,
+                "teacher_name": "陈老师",
+                "role": "fixed",
+                "classroom_id": 31,
+                "patrol_group_name": None,
+            },
+            {
+                "teacher_id": 42,
+                "teacher_name": "丁老师",
+                "role": "patrol",
+                "classroom_id": None,
+                "patrol_group_name": None,
+            },
         ]
 
     async def test_export_json_api(self, client, published_schedule):
@@ -328,9 +435,9 @@ class TestSqlExport:
         assert sql.count("INSERT INTO exam_classrooms ") == 1
         assert sql.count("INSERT INTO exam_teachers ") == 2
         assert "VALUES (61, 71, 51, 'A'" in sql
-        assert "VALUES (61, 31, 30)" in sql
-        assert "VALUES (61, 41, 'fixed', 31)" in sql
-        assert "VALUES (61, 42, 'patrol', NULL)" in sql
+        assert "VALUES (61, 31, 30, CURRENT_TIMESTAMP" in sql
+        assert "VALUES (61, 41, 'FIXED', 31, NULL," in sql
+        assert "VALUES (61, 42, 'PATROL', NULL, NULL," in sql
 
     async def test_export_sql_api(self, client, published_schedule):
         response = await client.get(f"{API}/sql", params={"version_id": published_schedule})
@@ -384,18 +491,8 @@ class TestExportRoutes:
 
 class TestDraftExport:
     @pytest.mark.parametrize("exporter", [export_json, export_excel, export_teacher_stats_excel])
-    @pytest.mark.xfail(
-        strict=True,
-        raises=pytest.fail.Exception,
-        reason="非空快照是字典，导出服务按 ORM 对象读取时段",
-    )
     async def test_export_from_snapshot(self, db_session, draft_id, exporter):
-        try:
-            payload = await exporter(db_session, version_id=draft_id)
-        except AttributeError as exc:
-            if exc.name == "time_slot_id" and isinstance(exc.obj, dict):
-                pytest.fail("导出器未将草稿明细转换为可读取的考试对象")
-            raise
+        payload = await exporter(db_session, version_id=draft_id)
         if exporter is export_json:
             (exam,) = payload["exams"]
             assert exam["exam_label"] == "B"
@@ -407,12 +504,23 @@ class TestDraftExport:
             sheet = load_workbook(BytesIO(payload))[STATS]
             assert sheet["H3"].value == 1 and sheet["H4"].value == 0
 
-    @pytest.mark.xfail(
-        strict=True, raises=pytest.fail.Exception, reason="SQL 导出跳过快照明细，只生成注释"
-    )
     async def test_export_sql_from_snapshot(self, db_session, draft_id):
         sql = await export_sql(db_session, version_id=draft_id)
-        if "快照数据" in sql and "INSERT INTO" not in sql:
-            pytest.fail("草稿 SQL 仅包含注释，无法还原该版本")
+        assert "INSERT INTO exam_classroom_classes " in sql
+        assert "VALUES (1, 31, 12," in sql
+        assert "VALUES (61, " not in sql
         assert "INSERT INTO exams " in sql
         assert "'B'" in sql
+
+
+@pytest.mark.parametrize(
+    "exporter", [export_excel, export_teacher_stats_excel, export_json, export_sql]
+)
+async def test_old_published_without_snapshot_never_uses_current_projection(
+    db_session, old_published_without_snapshot, exporter
+):
+    with pytest.raises(HTTPException) as exc:
+        await exporter(db_session, version_id=old_published_without_snapshot)
+    assert exc.value.status_code == 409
+    assert "快照" in exc.value.detail
+    assert (await export_json(db_session))["exams"][0]["id"] == 61

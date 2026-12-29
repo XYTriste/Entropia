@@ -1,21 +1,7 @@
-import type { ValidationStatus } from './validation';
+import type { Schema } from './contract';
 
-export interface VersionState {
-  period_id: number | null;
-  parent_version_id: number | null;
-  kind: string | null;
-  operator: string | null;
-  reason: string | null;
-  base_revision: number | null;
-  revision: number;
-  publishable: boolean;
-  rollbackable: boolean;
-  active: boolean;
-  adjustable: boolean;
-  undoable: boolean;
-  validation_status: ValidationStatus;
-  block_reason: string | null;
-}
+export type VersionState = Omit<Schema['VersionSummary'],
+  'id' | 'version_no' | 'status' | 'description' | 'created_at' | 'success'>;
 
 export type VersionAction = 'apply' | 'rollback';
 

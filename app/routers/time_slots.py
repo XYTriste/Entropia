@@ -22,6 +22,7 @@ from app.database import get_db
 from app.models.exam_period import ExamPeriod
 from app.models.time_slot import TimeSlot
 from app.schemas.time_slot import TimeSlotResponse
+from app.schemas.responses import DatedSlot, PeriodList, Result, SlotList, SlotUsage
 from app.services.data_guard import guard_no_schedule, lock_schedule_inputs
 from app.services.exam_periods import resolve_period
 from app.services.time_slot_templates import TEMPLATE_KEYS
@@ -31,7 +32,7 @@ router = APIRouter()
 DAY_NAMES = {1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五"}
 
 
-@router.get("/periods", response_model=dict)
+@router.get("/periods", response_model=Result[PeriodList])
 async def list_periods(db: AsyncSession = Depends(get_db)) -> dict:
     """按日期列出所有考试批次，包括尚无生效版本的批次。"""
     periods = await db.scalars(select(ExamPeriod).order_by(ExamPeriod.start_date, ExamPeriod.id))
@@ -56,7 +57,7 @@ def _in_period(period: ExamPeriod | None):
     return or_(template, TimeSlot.period_id == period.id)
 
 
-@router.get("/", response_model=dict)
+@router.get("/", response_model=Result[SlotList[SlotUsage]])
 async def list_time_slots(
     db: AsyncSession = Depends(get_db),
     day_of_week: int | None = Query(None, ge=1, le=5, description="按星期过滤"),
@@ -120,7 +121,7 @@ def _slot_key(slot: TimeSlot | Row) -> tuple:
     )
 
 
-@router.post("/generate", response_model=dict)
+@router.post("/generate", response_model=Result[SlotList[DatedSlot]])
 async def generate_time_slots(
     req: TimeSlotGenerateRequest,
     db: AsyncSession = Depends(get_db),

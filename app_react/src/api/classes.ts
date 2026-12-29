@@ -9,8 +9,8 @@ import type { Class } from '@/types';
 // 请求/响应类型
 export interface ClassCreate {
   name: string;
-  major_id?: number;
-  grade: string;
+  major_id: number;
+  grade: number;
   student_count?: number;
 }
 
